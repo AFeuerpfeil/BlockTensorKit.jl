@@ -29,6 +29,37 @@ function TO.tensoradd_structure(
         TK.select(adjoint(space(A)), adjointtensorindices(A, pA))
     end
 end
+function TO.tensoradd_structure(A::AdjointBlockTensorMap, pA::Index2Tuple, conjA::Bool)
+    return TO.tensoradd_structure(parent(A), adjointtensorindices(A, pA), !conjA)
+end
+
+@inline _unwrap_conj(t::AbstractTensorMap, p::Index2Tuple, c::Bool) = (t, p, c)
+@inline function _unwrap_conj(t::AdjointTensorMap, p::Index2Tuple, c::Bool)
+    return (parent(t), adjointtensorindices(t, p), !c)
+end
+
+const BlockOrAdjoint = Union{AbstractBlockTensorMap, AdjointBlockTensorMap}
+
+for (TC, TA) in Iterators.product(
+        (:AbstractTensorMap, :BlockOrAdjoint),
+        (:AbstractTensorMap, :BlockOrAdjoint),
+    )
+    (:BlockOrAdjoint ∉ (TC, TA)) && continue
+    @eval function TO.tensoradd!(
+            C::$TC, A::$TA, pA::Index2Tuple, conjA::Bool,
+            α::Number, β::Number, backend, allocator
+        )
+        tdst, tsrc, p, _, conjA′, α′, β′ = TK.unwrap_adjoints(
+            C, A, TK._canonicalize(pA, C), nothing, conjA, α, β
+        )
+        TC′ = scalartype(tdst)
+        TK._braid!(
+            tdst, tsrc, p, conjA′, allind(tsrc), TK._notwist(tdst),
+            _norm_alpha(TC′, α′), _norm_beta(TC′, β′), backend, allocator
+        )
+        return C
+    end
+end
 
 function TO.tensorscalar(t::AbstractBlockTensorMap{T, S, 0, 0}) where {T, S}
     return nonzero_length(t) == 0 ? zero(T) : TO.tensorscalar(only(nonzero_values(t)))
@@ -36,7 +67,7 @@ end
 
 # tensoralloc_contract
 # --------------------
-for TTA in (:AbstractTensorMap, :AbstractBlockTensorMap), TTB in (:AbstractTensorMap, :AbstractBlockTensorMap)
+for TTA in (:AbstractTensorMap, :BlockOrAdjoint), TTB in (:AbstractTensorMap, :BlockOrAdjoint)
     TTA == TTB == :AbstractTensorMap && continue
     @eval function TO.tensorcontract_type(
             TC,
@@ -89,8 +120,6 @@ function TO.tensoralloc(
 end
 
 # sparse results allocate the blocks that will be written up front
-const BlockOrAdjoint = Union{AbstractBlockTensorMap, AdjointBlockTensorMap}
-
 _tensoralloc(ttype, structure, keys, istemp::Val, allocator) =
     TO.tensoralloc(ttype, structure, istemp, allocator)
 function _tensoralloc(
@@ -118,15 +147,42 @@ function contract_keys(A, pA::Index2Tuple, B, pB::Index2Tuple, pAB::Index2Tuple)
     return keys
 end
 
-function TO.tensoralloc_add(
-        TC, A::BlockOrAdjoint, pA::Index2Tuple, conjA::Bool,
-        istemp::Val = Val(false), allocator = TO.DefaultAllocator()
+function _tensoralloc_add(
+        TC, A::AbstractBlockTensorMap, pA::Index2Tuple, conjA::Bool,
+        istemp::Val, allocator
     )
     ttype = TO.tensoradd_type(TC, A, pA, conjA)
     structure = TO.tensoradd_structure(A, pA, conjA)
     if ttype <: SparseBlockTensorMap
+        C = TO.tensoralloc(ttype, structure, istemp, allocator)
         p = TO.linearize(pA)
-        keys = (CartesianIndex(TT.getindices(I.I, p)) for I in nonzero_keys(A))
+        for I in nonzero_keys(A)
+            J = CartesianIndex(TT.getindices(I.I, p))
+            haskey(C, J) || (C[J] = newblock(C, J, allocator))
+        end
+        return C
+    else
+        return TO.tensoralloc(ttype, structure, istemp, allocator)
+    end
+end
+
+function TO.tensoralloc_add(
+        TC, A::BlockOrAdjoint, pA::Index2Tuple, conjA::Bool,
+        istemp::Val = Val(false), allocator = TO.DefaultAllocator()
+    )
+    A′, pA′, conjA′ = _unwrap_conj(A, pA, conjA)
+    return _tensoralloc_add(TC, A′, pA′, conjA′, istemp, allocator)
+end
+
+function _tensoralloc_contract(
+        TC, A::AbstractBlockTensorMap, pA::Index2Tuple, conjA::Bool,
+        B::AbstractBlockTensorMap, pB::Index2Tuple, conjB::Bool,
+        pAB::Index2Tuple, istemp::Val, allocator
+    )
+    ttype = TO.tensorcontract_type(TC, A, pA, conjA, B, pB, conjB, pAB)
+    structure = TO.tensorcontract_structure(A, pA, conjA, B, pB, conjB, pAB)
+    if ttype <: SparseBlockTensorMap
+        keys = contract_keys(A, pA, B, pB, pAB)
         return _tensoralloc(ttype, structure, keys, istemp, allocator)
     else
         return TO.tensoralloc(ttype, structure, istemp, allocator)
@@ -138,14 +194,9 @@ function TO.tensoralloc_contract(
         B::BlockOrAdjoint, pB::Index2Tuple, conjB::Bool,
         pAB::Index2Tuple, istemp::Val = Val(false), allocator = TO.DefaultAllocator()
     )
-    ttype = TO.tensorcontract_type(TC, A, pA, conjA, B, pB, conjB, pAB)
-    structure = TO.tensorcontract_structure(A, pA, conjA, B, pB, conjB, pAB)
-    if ttype <: SparseBlockTensorMap
-        keys = contract_keys(A, pA, B, pB, pAB)
-        return _tensoralloc(ttype, structure, keys, istemp, allocator)
-    else
-        return TO.tensoralloc(ttype, structure, istemp, allocator)
-    end
+    A′, pA′, conjA′ = _unwrap_conj(A, pA, conjA)
+    B′, pB′, conjB′ = _unwrap_conj(B, pB, conjB)
+    return _tensoralloc_contract(TC, A′, pA′, conjA′, B′, pB′, conjB′, pAB, istemp, allocator)
 end
 
 # Native block tensor contraction keeping `conjA::Bool, conjB::Bool` as runtime flags
@@ -277,12 +328,8 @@ function _block_contract!(
     length(pA[2]) == length(pB[1]) ||
         throw(IndexError("number of contracted indices does not match"))
 
-    if A isa AdjointTensorMap
-        A, pA, conjA = parent(A), adjointtensorindices(A, pA), !conjA
-    end
-    if B isa AdjointTensorMap
-        B, pB, conjB = parent(B), adjointtensorindices(B, pB), !conjB
-    end
+    A, pA, conjA = _unwrap_conj(A, pA, conjA)
+    B, pB, conjB = _unwrap_conj(B, pB, conjB)
 
     A′ = A isa AbstractBlockTensorMap ? A : convert(BlockTensorMap, A)
     B′ = B isa AbstractBlockTensorMap ? B : convert(BlockTensorMap, B)
@@ -291,6 +338,9 @@ function _block_contract!(
 
     pA′, pB′, pA″, pB″, pAB′ = TK._contract_candidates(pA, pB, pAB)
     dA, dB, dC = dim(A′), dim(B′), dim(C)
+    TC = scalartype(C)
+    αn = _norm_alpha(TC, α)
+    βn = _norm_beta(TC, β)
 
     # Note: for `C isa AdjointBlockTensorMap`, `C` is always copied (`copyC = true`) so we
     # evaluate destination cost against `C` itself.
@@ -301,15 +351,15 @@ function _block_contract!(
 
     return if min(memcost1, memcost2) <= min(memcost3, memcost4)
         if memcost1 <= memcost2
-            _block_blas_contract!(C, C′, A′, pA′, conjA, B′, pB′, conjB, pAB, α, β, backend, allocator)
+            _block_blas_contract!(C, C′, A′, pA′, conjA, B′, pB′, conjB, pAB, αn, βn, backend, allocator)
         else
-            _block_blas_contract!(C, C′, A′, pA″, conjA, B′, pB″, conjB, pAB, α, β, backend, allocator)
+            _block_blas_contract!(C, C′, A′, pA″, conjA, B′, pB″, conjB, pAB, αn, βn, backend, allocator)
         end
     else
         if memcost3 <= memcost4
-            _block_blas_contract!(C, C′, B′, reverse(pB′), conjB, A′, reverse(pA′), conjA, pAB′, α, β, backend, allocator)
+            _block_blas_contract!(C, C′, B′, reverse(pB′), conjB, A′, reverse(pA′), conjA, pAB′, αn, βn, backend, allocator)
         else
-            _block_blas_contract!(C, C′, B′, reverse(pB″), conjB, A′, reverse(pA″), conjA, pAB′, α, β, backend, allocator)
+            _block_blas_contract!(C, C′, B′, reverse(pB″), conjB, A′, reverse(pA″), conjA, pAB′, αn, βn, backend, allocator)
         end
     end
 end
@@ -349,6 +399,121 @@ function TO.tensorfree!(t::SparseBlockTensorMap, allocator = TO.DefaultAllocator
     return nothing
 end
 
+@inline function _trace_block_dst(tdst::AbstractBlockTensorMap, Idst::CartesianIndex, allocator)
+    if haskey(tdst, Idst)
+        return tdst[Idst], one(scalartype(tdst))
+    else
+        return newblock(tdst, Idst, allocator), Zero()
+    end
+end
+
+function _check_trace_spaces(tdst, tsrc, (p₁, p₂)::Index2Tuple, (q₁, q₂)::Index2Tuple, conjA::Bool)
+    TK.check_spacetype(tdst, tsrc)
+    (N₃ = length(q₁)) == length(q₂) ||
+        throw(IndexError("number of trace indices does not match"))
+    @boundscheck begin
+        space(tdst) == TO.tensoradd_structure(tsrc, (p₁, p₂), conjA) ||
+            throw(SpaceMismatch("trace: tsrc = $(codomain(tsrc))←$(domain(tsrc)),
+                    tdst = $(codomain(tdst))←$(domain(tdst)), p₁ = $(p₁), p₂ = $(p₂), conjA = $(conjA)"))
+        all(i -> space(tsrc, q₁[i]) == dual(space(tsrc, q₂[i])), 1:N₃) ||
+            throw(SpaceMismatch("trace: tsrc = $(codomain(tsrc))←$(domain(tsrc)),
+                    q₁ = $(q₁), q₂ = $(q₂)"))
+    end
+    return nothing
+end
+
+@inline function _tensortrace_block!(
+        c, vsrc, p::Index2Tuple, q::Index2Tuple, conjA::Bool,
+        α::Number, γ::Number, backend, allocator
+    )
+    if vsrc isa AdjointTensorMap
+        p = adjointtensorindices(vsrc, p)
+        q = adjointtensorindices(vsrc, q)
+        vsrc = parent(vsrc)
+        conjA = !conjA
+    end
+    if c isa AdjointTensorMap
+        cp = parent(c)
+        γ′ = γ isa Zero ? Zero() : conj(γ)
+        TO.tensortrace!(cp, vsrc, (p[2], p[1]), q, !conjA, conj(α), γ′, backend, allocator)
+        return c
+    end
+    return TO.tensortrace!(c, vsrc, p, q, conjA, α, γ, backend, allocator)
+end
+
+function _block_tensortrace!(
+        tdst::AbstractTensorMap,
+        tsrc::AbstractTensorMap,
+        (p₁, p₂)::Index2Tuple,
+        (q₁, q₂)::Index2Tuple,
+        conjA::Bool,
+        α::Number, β::Number,
+        backend, allocator,
+    )
+    if !(BraidingStyle(sectortype(tdst)) isa SymmetricBraiding)
+        throw(
+            SectorMismatch(
+                "only tensors with symmetric braiding rules can be contracted; try `@planar` instead",
+            ),
+        )
+    end
+    _check_trace_spaces(tdst, tsrc, (p₁, p₂), (q₁, q₂), conjA)
+
+    TC = scalartype(tdst)
+    α′ = _norm_alpha(TC, α)
+    isone(β) || (iszero(β) ? zerovector!(tdst) : scale!(tdst, β))
+    if tdst isa AbstractBlockTensorMap && tsrc isa AbstractBlockTensorMap
+        p_lin = (p₁..., p₂...)
+        @inbounds for (Isrc, vsrc) in nonzero_pairs(tsrc)
+            TT.getindices(Isrc.I, q₁) == TT.getindices(Isrc.I, q₂) || continue
+            Idst = CartesianIndex(TT.getindices(Isrc.I, p_lin))
+            c, γ = _trace_block_dst(tdst, Idst, allocator)
+            tdst[Idst] = _tensortrace_block!(
+                c, vsrc, (p₁, p₂), (q₁, q₂), conjA, α′, γ, backend, allocator
+            )
+        end
+    elseif tdst isa AbstractBlockTensorMap
+        Idst = first(CartesianIndices(tdst))
+        c, γ = _trace_block_dst(tdst, Idst, allocator)
+        tdst[Idst] = _tensortrace_block!(
+            c, tsrc, (p₁, p₂), (q₁, q₂), conjA, α′, γ, backend, allocator
+        )
+    else
+        @inbounds for (Isrc, vsrc) in nonzero_pairs(tsrc)
+            TT.getindices(Isrc.I, q₁) == TT.getindices(Isrc.I, q₂) || continue
+            _tensortrace_block!(
+                tdst, vsrc, (p₁, p₂), (q₁, q₂), conjA, α′, one(TC), backend, allocator
+            )
+        end
+    end
+    return tdst
+end
+
+for (TC, TA) in Iterators.product(
+        (:AbstractTensorMap, :BlockOrAdjoint),
+        (:AbstractTensorMap, :BlockOrAdjoint),
+    )
+    (:BlockOrAdjoint ∉ (TC, TA)) && continue
+    @eval function TO.tensortrace!(
+            C::$TC, A::$TA, p::Index2Tuple, q::Index2Tuple, conjA::Bool,
+            α::Number, β::Number, backend, allocator
+        )
+        p′ = TK._canonicalize(p, C)
+        tdst = C
+        if tdst isa AdjointTensorMap
+            tdst, p′, conjA, α, β = parent(tdst), (p′[2], p′[1]), !conjA, conj(α), conj(β)
+        end
+        tsrc = A
+        if tsrc isa AdjointTensorMap
+            p′, q = adjointtensorindices(tsrc, p′), adjointtensorindices(tsrc, q)
+            tsrc = parent(tsrc)
+            conjA = !conjA
+        end
+        _block_tensortrace!(tdst, tsrc, p′, q, conjA, α, β, backend, allocator)
+        return C
+    end
+end
+
 function TK.trace_permute!(
         tdst::AbstractBlockTensorMap,
         tsrc::AbstractBlockTensorMap,
@@ -357,38 +522,7 @@ function TK.trace_permute!(
         α::Number, β::Number,
         backend::AbstractBackend = TO.DefaultBackend(),
     )
-    # some input checks
-    TK.check_spacetype(tdst, tsrc)
-    if !(BraidingStyle(sectortype(tdst)) isa SymmetricBraiding)
-        throw(
-            SectorMismatch(
-                "only tensors with symmetric braiding rules can be contracted; try `@planar` instead",
-            ),
-        )
-    end
-    (N₃ = length(q₁)) == length(q₂) ||
-        throw(IndexError("number of trace indices does not match"))
-
-    @boundscheck begin
-        space(tdst) == TK.select(space(tsrc), (p₁, p₂)) ||
-            throw(SpaceMismatch("trace: tsrc = $(codomain(tsrc))←$(domain(tsrc)),
-                    tdst = $(codomain(tdst))←$(domain(tdst)), p₁ = $(p₁), p₂ = $(p₂)"))
-        all(i -> space(tsrc, q₁[i]) == dual(space(tsrc, q₂[i])), 1:N₃) ||
-            throw(SpaceMismatch("trace: tsrc = $(codomain(tsrc))←$(domain(tsrc)),
-                    q₁ = $(q₁), q₂ = $(q₂)"))
-    end
-
-    TC = scalartype(tdst)
-    α′ = _norm_alpha(TC, α)
-    isone(β) || (iszero(β) ? zerovector!(tdst) : scale!(tdst, β))
-    @inbounds for (Isrc, vsrc) in nonzero_pairs(tsrc)
-        TT.getindices(Isrc.I, q₁) == TT.getindices(Isrc.I, q₂) || continue
-        Idst = CartesianIndex(TT.getindices(Isrc.I, (p₁..., p₂...)))
-        _addblock!(tdst, Idst, one(TC)) do c, γ
-            TensorKit.trace_permute!(c, vsrc, (p₁, p₂), (q₁, q₂), α′, γ, backend)
-        end
-    end
-    return tdst
+    return _block_tensortrace!(tdst, tsrc, (p₁, p₂), (q₁, q₂), false, α, β, backend, nothing)
 end
 
 # TensorKit's `planartrace!` only goes through `trace_permute!` for bosonic sectors, the others
@@ -398,28 +532,17 @@ function TK.planartrace!(
         (p₁, p₂)::Index2Tuple, (q₁, q₂)::Index2Tuple,
         α::Number, β::Number, backend, allocator
     )
-    TK.check_spacetype(tdst, tsrc)
-    (N₃ = length(q₁)) == length(q₂) ||
-        throw(IndexError("number of trace indices does not match"))
-
-    @boundscheck begin
-        space(tdst) == TK.select(space(tsrc), (p₁, p₂)) ||
-            throw(SpaceMismatch("trace: tsrc = $(codomain(tsrc))←$(domain(tsrc)),
-                    tdst = $(codomain(tdst))←$(domain(tdst)), p₁ = $(p₁), p₂ = $(p₂)"))
-        all(i -> space(tsrc, q₁[i]) == dual(space(tsrc, q₂[i])), 1:N₃) ||
-            throw(SpaceMismatch("trace: tsrc = $(codomain(tsrc))←$(domain(tsrc)),
-                    q₁ = $(q₁), q₂ = $(q₂)"))
-    end
+    _check_trace_spaces(tdst, tsrc, (p₁, p₂), (q₁, q₂), false)
 
     TC = scalartype(tdst)
     α′ = _norm_alpha(TC, α)
     isone(β) || (iszero(β) ? zerovector!(tdst) : scale!(tdst, β))
+    p_lin = (p₁..., p₂...)
     @inbounds for (Isrc, vsrc) in nonzero_pairs(tsrc)
         TT.getindices(Isrc.I, q₁) == TT.getindices(Isrc.I, q₂) || continue
-        Idst = CartesianIndex(TT.getindices(Isrc.I, (p₁..., p₂...)))
-        _addblock!(tdst, Idst, one(TC), allocator) do c, γ
-            TK.planartrace!(c, vsrc, (p₁, p₂), (q₁, q₂), α′, γ, backend, allocator)
-        end
+        Idst = CartesianIndex(TT.getindices(Isrc.I, p_lin))
+        c, γ = _trace_block_dst(tdst, Idst, allocator)
+        tdst[Idst] = TK.planartrace!(c, vsrc, (p₁, p₂), (q₁, q₂), α′, γ, backend, allocator)
     end
     return tdst
 end

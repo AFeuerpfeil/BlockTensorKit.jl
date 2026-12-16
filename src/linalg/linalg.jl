@@ -403,7 +403,7 @@ end
 @inline (f::_SelectKey)(I::CartesianIndex) = CartesianIndex(TT.getindices(I.I, f.inds))
 
 # Generic fallback for `BraidingTensor` / non-`BlasFloat` / mixed scalars / abstract eltypes
-function _generic_block_mul!(
+@noinline function _generic_block_mul!(
         C::AbstractBlockTensorMap,
         A::AbstractBlockTensorMap, adjA::Bool,
         B::AbstractBlockTensorMap, adjB::Bool,
@@ -478,7 +478,7 @@ function _block_mul!(
         α′ = _norm_alpha(scalartype(C), α)
         return _flat_block_mul!(C, A, adjA, B, adjB, α′)
     end
-    return _generic_block_mul!(C, A, adjA, B, adjB, α)
+    return _generic_block_mul!(C, A, adjA, B, adjB, _norm_alpha(scalartype(C), α))
 end
 
 function LinearAlgebra.mul!(
@@ -522,7 +522,10 @@ for (TC, TA, TB) in Iterators.product(
         Iterators.repeated((:AbstractTensorMap, :AbstractBlockTensorMap), 3)...
     )
     (:AbstractBlockTensorMap ∉ (TC, TA, TB) || all(==(:AbstractBlockTensorMap), (TC, TA, TB))) && continue
-    @eval function LinearAlgebra.mul!(C::$TC, A::$TA, B::$TB, α::Number, β::Number)
+    @eval @noinline function LinearAlgebra.mul!(
+            @nospecialize(C::$TC), @nospecialize(A::$TA), @nospecialize(B::$TB),
+            @nospecialize(α::Number), @nospecialize(β::Number),
+        )
         A′ = A isa AbstractBlockTensorMap ? A : convert(BlockTensorMap, A)
         B′ = B isa AbstractBlockTensorMap ? B : convert(BlockTensorMap, B)
         if C isa AbstractBlockTensorMap

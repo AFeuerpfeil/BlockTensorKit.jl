@@ -52,6 +52,26 @@ end
         return _braid_dense!(tdst, tsrc, p, conjsrc, levels, twistmask, α′, β′, backend, allocator)
     end
 end
+@propagate_inbounds function _braid_sparse!(
+        tdst::AbstractBlockTensorMap, tsrc::AbstractBlockTensorMap, p::Index2Tuple, conjsrc::Bool,
+        levels::IndexTuple, twistmask::Tuple{Vararg{Bool}}, α′, β′, backend, allocator
+    )
+    p_lin = (p[1]..., p[2]...)
+    @inbounds for (I, v) in nonzero_pairs(tsrc)
+        I′ = CartesianIndex(TT.getindices(I.I, p_lin))
+        if haskey(tdst, I′)
+            γ = iszero(β′) ? Zero() : β′
+            tdst[I′] = _braid_block!(
+                tdst[I′], v, p, conjsrc, levels, twistmask, α′, γ, backend, allocator
+            )
+        else
+            tdst[I′] = _braid_block!(
+                newblock(tdst, I′, allocator), v, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator
+            )
+        end
+    end
+    return tdst
+end
 @propagate_inbounds function TK._braid!(
         tdst::AbstractBlockTensorMap, tsrc::AbstractBlockTensorMap, p::Index2Tuple, conjsrc::Bool,
         levels::IndexTuple, twistmask::Tuple{Vararg{Bool}}, α, β, backend, allocator
@@ -63,21 +83,10 @@ end
     p_lin = (p[1]..., p[2]...)
     _scale_untouched!(tdst, tsrc, β′, p_lin)
     if iszero(β′)
-        @inbounds for (I, v) in nonzero_pairs(tsrc)
-            I′ = CartesianIndex(TT.getindices(I.I, p_lin))
-            _addblock!(tdst, I′, Zero(), allocator) do c, γ
-                _braid_block!(c, v, p, conjsrc, levels, twistmask, α′, γ, backend, allocator)
-            end
-        end
+        return _braid_sparse!(tdst, tsrc, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator)
     else
-        @inbounds for (I, v) in nonzero_pairs(tsrc)
-            I′ = CartesianIndex(TT.getindices(I.I, p_lin))
-            _addblock!(tdst, I′, β′, allocator) do c, γ
-                _braid_block!(c, v, p, conjsrc, levels, twistmask, α′, γ, backend, allocator)
-            end
-        end
+        return _braid_sparse!(tdst, tsrc, p, conjsrc, levels, twistmask, α′, β′, backend, allocator)
     end
-    return tdst
 end
 # a block tensor holding a single block is interchangeable with that block
 @propagate_inbounds function TK._braid!(
@@ -99,16 +108,29 @@ end
     end
 end
 @propagate_inbounds function TK._braid!(
-        tdst::BlockTensorMap, tsrc::TensorMap, p::Index2Tuple, conjsrc::Bool,
+        tdst::AbstractBlockTensorMap, tsrc::TensorMap, p::Index2Tuple, conjsrc::Bool,
         levels::IndexTuple, twistmask::Tuple{Vararg{Bool}}, α, β, backend, allocator
     )
+    @boundscheck TK.spacecheck_transform(TK.permute, space(tdst), space(tsrc), p, conjsrc)
     TC = scalartype(tdst)
     α′ = _norm_alpha(TC, α)
     β′ = _norm_beta(TC, β)
-    if iszero(β′)
-        TK._braid!(only(tdst), tsrc, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator)
+    if tdst isa BlockTensorMap
+        if iszero(β′)
+            _braid_block!(only(tdst), tsrc, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator)
+        else
+            _braid_block!(only(tdst), tsrc, p, conjsrc, levels, twistmask, α′, β′, backend, allocator)
+        end
     else
-        TK._braid!(only(tdst), tsrc, p, conjsrc, levels, twistmask, α′, β′, backend, allocator)
+        I1 = first(CartesianIndices(tdst))
+        if haskey(tdst, I1)
+            γ = iszero(β′) ? Zero() : β′
+            tdst[I1] = _braid_block!(tdst[I1], tsrc, p, conjsrc, levels, twistmask, α′, γ, backend, allocator)
+        else
+            tdst[I1] = _braid_block!(
+                newblock(tdst, I1, allocator), tsrc, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator
+            )
+        end
     end
     return tdst
 end

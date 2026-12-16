@@ -431,4 +431,140 @@ end
             @test adapt(Vector{ComplexF64}, D_gpu) ≈ D_cpu
         end
     end
+
+    @testset "tensoradd! and tensortrace! with AdjointBlockTensorMap, conjA, and mixed TensorMap" begin
+        for (name, Va, Vb, Vc) in (
+                ("Trivial", V1, V2, V3),
+                ("U1Irrep", Vu, Vu', Vu),
+                ("FermionParity", Vf, Vf', Vf),
+            )
+            for Asparse in (false, true), Csparse in (false, true)
+                WA = Va ⊗ Vb ← Vc
+                p = ((3, 1), (2,))
+                A = Asparse ? sprand(ComplexF64, WA, 0.6) : randn(ComplexF64, WA)
+                Ad = convert(TensorMap, A)
+                Aadj = TensorKit.AdjointTensorMap(A)
+                Aadjd = TensorKit.AdjointTensorMap(Ad)
+
+                # TO.tensoradd! with conjA=true and AdjointBlockTensorMap src/dst
+                for conjA in (false, true)
+                    C1 = TensorOperations.tensoralloc_add(ComplexF64, Aadj, p, conjA, Val(false))
+                    C1 = Csparse ? sparse(C1) : BlockTensorMap(C1)
+                    randn!(C1)
+                    C1_ref = convert(TensorMap, C1)
+                    α, β = randn(ComplexF64), randn(ComplexF64)
+                    TensorOperations.tensoradd!(
+                        C1, Aadj, p, conjA, α, β,
+                        TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                    )
+                    TensorOperations.tensoradd!(
+                        C1_ref, Aadjd, p, conjA, α, β,
+                        TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                    )
+                    @test convert(TensorMap, C1) ≈ C1_ref
+
+                    # AdjointBlockTensorMap destination
+                    W_D = TensorOperations.tensoradd_structure(A, p, conjA)'
+                    D_dst = Csparse ? sprand(ComplexF64, W_D, 0.5) : randn(ComplexF64, W_D)
+                    D_ref = convert(TensorMap, D_dst)
+                    TensorOperations.tensoradd!(
+                        TensorKit.AdjointTensorMap(D_dst), A, p, conjA, α, β,
+                        TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                    )
+                    TensorOperations.tensoradd!(
+                        TensorKit.AdjointTensorMap(D_ref), Ad, p, conjA, α, β,
+                        TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                    )
+                    @test convert(TensorMap, D_dst) ≈ D_ref
+                end
+
+                # TO.tensortrace! with conjA=true, AdjointBlockTensorMap, and BlockTensorMap{AdjointTensorMap}
+                Wtr = Va ⊗ Vb ← Vc ⊗ Vb
+                Atr = Asparse ? sprand(ComplexF64, Wtr, 0.6) : randn(ComplexF64, Wtr)
+                Atr_d = convert(TensorMap, Atr)
+                pt, qt = ((1,), (3,)), ((2,), (4,))
+                for conjA in (false, true)
+                    for src in (Atr, TensorKit.AdjointTensorMap(Atr), Atr')
+                        src_d = src === Atr ? Atr_d : (src isa TensorKit.AdjointTensorMap ? TensorKit.AdjointTensorMap(Atr_d) : Atr_d')
+                        Wout = TensorOperations.tensoradd_structure(src, pt, conjA)
+                        C_tr = Csparse ? sprand(ComplexF64, Wout, 0.5) : randn(ComplexF64, Wout)
+                        C_tr_d = convert(TensorMap, C_tr)
+                        α, β = randn(ComplexF64), randn(ComplexF64)
+                        TensorOperations.tensortrace!(
+                            C_tr, src, pt, qt, conjA, α, β,
+                            TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                        )
+                        TensorOperations.tensortrace!(
+                            C_tr_d, src_d, pt, qt, conjA, α, β,
+                            TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                        )
+                        @test convert(TensorMap, C_tr) ≈ C_tr_d
+                    end
+
+                    # AdjointBlockTensorMap destination in tensortrace!
+                    Wout = TensorOperations.tensoradd_structure(Atr, pt, conjA)
+                    D_tr = Csparse ? sprand(ComplexF64, Wout', 0.5) : randn(ComplexF64, Wout')
+                    D_tr_d = convert(TensorMap, D_tr)
+                    α, β = randn(ComplexF64), randn(ComplexF64)
+                    TensorOperations.tensortrace!(
+                        TensorKit.AdjointTensorMap(D_tr), Atr, pt, qt, conjA, α, β,
+                        TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                    )
+                    TensorOperations.tensortrace!(
+                        TensorKit.AdjointTensorMap(D_tr_d), Atr_d, pt, qt, conjA, α, β,
+                        TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                    )
+                    @test convert(TensorMap, D_tr) ≈ D_tr_d
+                end
+
+                # NaN safety in tensortrace! with β = Zero() and β = 0.0
+                Wout = TensorOperations.tensoradd_structure(Atr, pt, true)
+                C_nan = Csparse ? sprand(ComplexF64, Wout, 0.5) : randn(ComplexF64, Wout)
+                scale!(C_nan, NaN)
+                TensorOperations.tensortrace!(
+                    C_nan, Atr, pt, qt, true, One(), Zero(),
+                    TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                )
+                @test convert(TensorMap, C_nan) ≈
+                    TensorOperations.tensortrace!(
+                        zerovector(convert(TensorMap, C_nan)), Atr_d, pt, qt, true, One(), Zero(),
+                        TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                    )
+            end
+        end
+
+        # Mixed TensorMap (ProductSpace) and SparseBlockTensorMap (SumSpace) in tensoradd! & tensortrace!
+        Wp = ℂ^2 ← ℂ^3
+        A_tm = randn(ComplexF64, Wp)
+        C_sp = spzeros(ComplexF64, SumSpace(ℂ^2) ← SumSpace(ℂ^3))
+        TensorOperations.tensoradd!(
+            C_sp, A_tm, ((1,), (2,)), false, 1.5, Zero(),
+            TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+        )
+        @test convert(TensorMap, C_sp) ≈ 1.5 * A_tm
+
+        Wtr_mix = ℂ^2 ⊗ SumSpace(ℂ^2, ℂ^1) ← ℂ^3 ⊗ SumSpace(ℂ^2, ℂ^1)
+        A_mix = sprand(ComplexF64, Wtr_mix, 0.7)
+        for conjA_mix in (false, true)
+            W_mix_out = conjA_mix ? ((ℂ^2)' ← (ℂ^3)') : (ℂ^2 ← ℂ^3)
+            C_tm = randn(ComplexF64, W_mix_out)
+            C_tm_ref = copy(C_tm)
+            TensorOperations.tensortrace!(
+                C_tm, A_mix, ((1,), (3,)), ((2,), (4,)), conjA_mix, 1.2 + 0.3im, 0.4,
+                TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+            )
+            TensorOperations.tensortrace!(
+                C_tm_ref, convert(TensorMap, A_mix), ((1,), (3,)), ((2,), (4,)), conjA_mix, 1.2 + 0.3im, 0.4,
+                TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+            )
+            @test C_tm ≈ C_tm_ref
+        end
+
+        # BraidingTensor multiplication via _generic_block_mul!
+        τ = BraidingTensor(V1, V1)
+        B_bt = sprand(ComplexF64, space(τ), 0.7)
+        C_bt = similar(B_bt)
+        mul!(C_bt, τ, B_bt, 1.0, Zero())
+        @test convert(TensorMap, C_bt) ≈ convert(TensorMap, τ) * convert(TensorMap, B_bt)
+    end
 end
