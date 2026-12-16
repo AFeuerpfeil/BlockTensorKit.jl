@@ -436,7 +436,7 @@ end
     if c isa AdjointTensorMap
         cp = parent(c)
         γ′ = γ isa Zero ? Zero() : conj(γ)
-        TO.tensortrace!(cp, vsrc, (p[2], p[1]), q, !conjA, conj(α), γ′, backend, allocator)
+        TO.tensortrace!(cp, vsrc, (p[2], p[1]), (q[2], q[1]), !conjA, conj(α), γ′, backend, allocator)
         return c
     end
     return TO.tensortrace!(c, vsrc, p, q, conjA, α, γ, backend, allocator)
@@ -508,7 +508,7 @@ for (TC, TA) in Iterators.product(
         p′ = TK._canonicalize(p, C)
         tdst = C
         if tdst isa AdjointTensorMap
-            tdst, p′, conjA, α, β = parent(tdst), (p′[2], p′[1]), !conjA, conj(α), conj(β)
+            tdst, p′, q, conjA, α, β = parent(tdst), (p′[2], p′[1]), (q[2], q[1]), !conjA, conj(α), conj(β)
         end
         tsrc, p′, q, conjA = _unwrap_trace_src(A, p′, q, conjA)
         α′ = _prepare_tensortrace!(tdst, tsrc, p′, q, conjA, α, β)

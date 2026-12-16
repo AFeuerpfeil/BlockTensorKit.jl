@@ -347,9 +347,11 @@ function _flat_block_mul!(
         C::AbstractBlockTensorMap,
         A::AbstractBlockTensorMap, adjA::Bool,
         B::AbstractBlockTensorMap, adjB::Bool,
-        α::TC,
-    ) where {TC}
+        α_raw::Number,
+    )
     (nonzero_length(A) == 0 || nonzero_length(B) == 0 || length(C) == 0) && return C
+    TC = scalartype(C)
+    α = α_raw isa One ? one(TC) : (α_raw isa Zero ? zero(TC) : convert(TC, α_raw))
     if C isa BlockTensorMap && A isa BlockTensorMap && B isa BlockTensorMap
         flatC = _pack_flat_dense(C, false)
         flatA = _pack_flat_dense(A, adjA)
@@ -474,11 +476,11 @@ function _block_mul!(
     end
     iszero(α) && return C
 
-    if _can_flat_mul(C, A, B, α)
-        α′ = _norm_alpha(scalartype(C), α)
+    α′ = _norm_alpha(scalartype(C), α)
+    if _can_flat_mul(C, A, B, α′)
         return _flat_block_mul!(C, A, adjA, B, adjB, α′)
     end
-    return _generic_block_mul!(C, A, adjA, B, adjB, _norm_alpha(scalartype(C), α))
+    return _generic_block_mul!(C, A, adjA, B, adjB, α′)
 end
 
 function LinearAlgebra.mul!(

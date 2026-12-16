@@ -596,5 +596,27 @@ end
         C_bt = similar(B_bt)
         mul!(C_bt, τ, B_bt, 1.0, Zero())
         @test convert(TensorMap, C_bt) ≈ convert(TensorMap, τ) * convert(TensorMap, B_bt)
+
+        # Regression: lossless scalar normalization on mixed/non-BlasFloat mul! + Float32 flat BLAS
+        A_64 = BlockTensorMap(fill(TensorMap(fill(1.0e25, 2, 2), ℂ^2 ← ℂ^2), 1, 1), SumSpace(ℂ^2) ← SumSpace(ℂ^2))
+        B_64 = BlockTensorMap(fill(TensorMap(fill(1.0e25, 2, 2), ℂ^2 ← ℂ^2), 1, 1), SumSpace(ℂ^2) ← SumSpace(ℂ^2))
+        C_32 = zeros(Float32, SumSpace(ℂ^2) ← SumSpace(ℂ^2))
+        mul!(C_32, A_64, B_64, 1.0e-50, 0.0)
+        @test convert(TensorMap, C_32) ≈ TensorMap(fill(2.0f0, 2, 2), ℂ^2 ← ℂ^2)
+
+        A_int = BlockTensorMap(fill(TensorMap(fill(2, 2, 2), ℂ^2 ← ℂ^2), 1, 1), SumSpace(ℂ^2) ← SumSpace(ℂ^2))
+        B_int = BlockTensorMap(fill(TensorMap(fill(1, 2, 2), ℂ^2 ← ℂ^2), 1, 1), SumSpace(ℂ^2) ← SumSpace(ℂ^2))
+        C_int = zeros(Int, SumSpace(ℂ^2) ← SumSpace(ℂ^2))
+        mul!(C_int, A_int, B_int, 0.5, 0)
+        @test convert(TensorMap, C_int) == TensorMap(fill(2, 2, 2), ℂ^2 ← ℂ^2)
+
+        # Float32 homogeneous flat mul! with Float64 scalars hits fast Float32 path cleanly
+        A_32 = randn(Float32, V1 ← V2)
+        B_32 = randn(Float32, V2 ← V3)
+        C_32h = randn(Float32, V1 ← V3)
+        C_32h_ref = convert(TensorMap, C_32h)
+        mul!(C_32h, A_32, B_32, 2.0, 0.5)
+        mul!(C_32h_ref, convert(TensorMap, A_32), convert(TensorMap, B_32), 2.0, 0.5)
+        @test convert(TensorMap, C_32h) ≈ C_32h_ref
     end
 end
