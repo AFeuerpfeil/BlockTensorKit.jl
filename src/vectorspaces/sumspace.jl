@@ -108,7 +108,13 @@ sumspacetype(::Type{S}) where {S <: ElementarySpace} = SumSpace{S}
 # another `map` call, and nothing that calls it is cached (JuliaLang/julia#64862).
 TensorKit.dims(S::SumSpace) = [dim(V) for V in S.spaces]
 TensorKit.dim(S::SumSpace, n::Int) = dim(S.spaces[n])
-TensorKit.dim(S::SumSpace) = sum(dims(S))
+function TensorKit.dim(S::SumSpace)
+    d = zero(TK.dimscalartype(sectortype(S)))
+    for V in S.spaces
+        d += dim(V)
+    end
+    return d
+end
 
 TensorKit.isdual(S::SumSpace) = S.dual
 TensorKit.dual(S::SumSpace{CartesianSpace}) = SumSpace([dual(V) for V in S.spaces]; dual = false)
@@ -159,7 +165,15 @@ TensorKit.dim(S::SumSpace, ::Trivial) = sum(v -> dim(v, Trivial()), S.spaces; in
 
 # TODO: find a better name for this function
 
-TensorKit.compose(V, W) = TensorKit.compose(promote(V, W)...)
+function TensorKit.compose(V::TensorMapSumSpace{S}, W::TensorMapSpace{S}) where {S <: IndexSpace}
+    return TensorKit.compose(promote(V, W)...)
+end
+function TensorKit.compose(V::TensorMapSpace{S}, W::TensorMapSumSpace{S}) where {S <: IndexSpace}
+    return TensorKit.compose(promote(V, W)...)
+end
+function TensorKit.compose(V::TensorMapSumSpace{S}, W::TensorMapSumSpace{S}) where {S <: IndexSpace}
+    return @invoke TensorKit.compose(V::HomSpace{SumSpace{S}}, W::HomSpace{SumSpace{S}})
+end
 # bit of a hack to make spacechecks happy?
 Base.:(==)(V::SumSpace{S}, W::S) where {S} = ==(promote(V, W)...)
 Base.:(==)(V::S, W::SumSpace{S}) where {S} = ==(promote(V, W)...)
@@ -303,6 +317,13 @@ end
 
 # TensorMapSumSpace
 # -----------------
+function TensorKit.dim(W::TensorMapSumSpace{S, N₁, N₂}) where {S, N₁, N₂}
+    sectortype(W) === Trivial && return prod(dims(W); init = 1)
+    cod = convert(ProductSpace{S, N₁}, codomain(W))
+    dom = convert(ProductSpace{S, N₂}, domain(W))
+    return dim(cod ← dom)
+end
+
 # function TensorKit.fusionblockstructure(
 #     W::TensorMapSumSpace{S,N₁,N₂}, cachestyle::TensorKit.CacheStyle
 # ) where {S,N₁,N₂}

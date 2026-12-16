@@ -26,78 +26,424 @@ for TA in (:AbstractBlockTensorMap, :(TK.DiagonalTensorMap), :(TK.AdjointTensorM
     end
 end
 
-# This is a generic implementation of `mul!` for BlockTensors that is used to make it easier
-# to work with abstract element types, that might not support in-place operations.
-# For now, the implementation might not be hyper-optimized, but the assumption is that we
-# are in the limit where multiplying the individual elements is the bottleneck.
-# With that in mind, we simply write the multiplication in terms of sparse tensors.
-function LinearAlgebra.mul!(
-        C::AbstractBlockTensorMap, A::AbstractBlockTensorMap, B::AbstractBlockTensorMap,
-        α::Number, β::Number,
+@noinline function _check_mul_spaces(VC, VA, VB)
+    compose(VA, VB) == VC ||
+        throw(SpaceMismatch(lazy"$VC ≠ $VA * $VB"))
+    return nothing
+end
+
+# Rank- and adjoint-erased 2D block descriptor for fast CPU + GPU contraction kernels.
+# Erases (N₁, N₂, S, AdjointTensorMap) so inner loops and `Base.Sort` compile once per
+# `(storage, sector, scalartype)` instead of once per rank/adjoint combination.
+const _FlatLeaf = Union{
+    TensorMap,
+    AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, <:TensorMap},
+}
+
+struct _FlatBlock{A, BS}
+    data::A
+    bs::BS
+    adj::Bool
+end
+
+@inline function _flat_bs(t::TensorMap)
+    if sectortype(t) === Trivial
+        return (dim(codomain(t)), dim(domain(t)))
+    else
+        return TK.blockstructure(space(t))
+    end
+end
+
+@inline _flatblock(t::TensorMap, adj::Bool = false) =
+    _FlatBlock(t.data, _flat_bs(t), adj)
+@inline function _flatblock(
+        t::AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, <:TensorMap}, adj::Bool = false
     )
-    compose(space(A), space(B)) == space(C) ||
-        throw(SpaceMismatch(lazy"$(space(C)) ≠ $(space(A)) * $(space(B))"))
+    p = parent(t)
+    return _FlatBlock(p.data, _flat_bs(p), !adj)
+end
 
-    scale!(C, β)
+@inline function _can_flat_mul(
+        C::AbstractBlockTensorMap, A::AbstractBlockTensorMap, B::AbstractBlockTensorMap, α::Number
+    )
+    TC = scalartype(C)
+    return TC <: LinearAlgebra.BlasFloat &&
+        scalartype(A) === TC &&
+        scalartype(B) === TC &&
+        (α isa Real || α isa One || α isa Zero || TC <: Complex) &&
+        eltype(C) <: _FlatLeaf &&
+        eltype(A) <: _FlatLeaf &&
+        eltype(B) <: _FlatLeaf
+end
 
-    sortIA(IA) = CartesianIndex(TT.getindices(IA.I, domainind(A)))
-    keysA = sort!(vec(collect(nonzero_keys(A))); by = sortIA)
-    sortIB(IB) = CartesianIndex(TT.getindices(IB.I, codomainind(B)))
-    keysB = sort!(vec(collect(nonzero_keys(B))); by = sortIB)
+@inline function _matmul_adj!(MC, MA, adjA::Bool, MB, adjB::Bool, α, β)
+    if adjA
+        if adjB
+            mul!(MC, adjoint(MA), adjoint(MB), α, β)
+        else
+            mul!(MC, adjoint(MA), MB, α, β)
+        end
+    else
+        if adjB
+            mul!(MC, MA, adjoint(MB), α, β)
+        else
+            mul!(MC, MA, MB, α, β)
+        end
+    end
+    return nothing
+end
+
+@inline function _sector_gemm!(
+        c::_FlatBlock{AC, Tuple{Int, Int}},
+        a::_FlatBlock{AA, Tuple{Int, Int}},
+        b::_FlatBlock{AB, Tuple{Int, Int}},
+        α::TC,
+    ) where {AC, AA, AB, TC}
+    if c.adj
+        return _sector_gemm!(
+            _FlatBlock(c.data, c.bs, false),
+            _FlatBlock(b.data, b.bs, !b.adj),
+            _FlatBlock(a.data, a.bs, !a.adj),
+            conj(α),
+        )
+    end
+    (c.bs[1] == 0 || c.bs[2] == 0 || a.bs[1] == 0 || a.bs[2] == 0 || b.bs[1] == 0 || b.bs[2] == 0) &&
+        return nothing
+    MC = reshape(c.data, c.bs)
+    MA = reshape(a.data, a.bs)
+    MB = reshape(b.data, b.bs)
+    _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, one(TC))
+    return nothing
+end
+
+function _sector_gemm!(
+        c::_FlatBlock{AC, BS},
+        a::_FlatBlock{AA, BS},
+        b::_FlatBlock{AB, BS},
+        α::TC,
+    ) where {AC, AA, AB, BS, TC}
+    if c.adj
+        return _sector_gemm!(
+            _FlatBlock(c.data, c.bs, false),
+            _FlatBlock(b.data, b.bs, !b.adj),
+            _FlatBlock(a.data, a.bs, !a.adj),
+            conj(α),
+        )
+    end
+    pC = pairs(c.bs)
+    pA = pairs(a.bs)
+    pB = pairs(b.bs)
+    nextC = iterate(pC)
+    nextA = iterate(pA)
+    nextB = iterate(pB)
+    β = one(TC)
+    @inbounds while !isnothing(nextC) && !isnothing(nextA) && !isnothing(nextB)
+        (cC, (szC, rC)), stateC = nextC
+        (cA, (szA, rA)), stateA = nextA
+        (cB, (szB, rB)), stateB = nextB
+        if cA == cC && cB == cC
+            MC = reshape(view(c.data, rC), szC)
+            MA = reshape(view(a.data, rA), szA)
+            MB = reshape(view(b.data, rB), szB)
+            _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, β)
+            nextA = iterate(pA, stateA)
+            nextB = iterate(pB, stateB)
+            nextC = iterate(pC, stateC)
+        elseif cA < cC
+            nextA = iterate(pA, stateA)
+        elseif cB < cC
+            nextB = iterate(pB, stateB)
+        else
+            nextC = iterate(pC, stateC)
+        end
+    end
+    return nothing
+end
+
+@inline function _mat_dims(t::AbstractBlockTensorMap)
+    sz = size(t)
+    m = prod(TT.getindices(sz, codomainind(t)); init = 1)
+    n = prod(TT.getindices(sz, domainind(t)); init = 1)
+    return m, n
+end
+
+function _pack_flat_dense(t::BlockTensorMap, adj::Bool = false)
+    m, n = _mat_dims(t)
+    src = reshape(parent(t), (m, n))
+    b11 = _flatblock(src[1, 1], adj)
+    FB = typeof(b11)
+    if adj
+        out = Matrix{FB}(undef, n, m)
+        @inbounds for j in 1:n, i in 1:m
+            out[j, i] = _flatblock(src[i, j], true)
+        end
+        return out
+    else
+        out = Matrix{FB}(undef, m, n)
+        @inbounds for j in 1:n, i in 1:m
+            out[i, j] = _flatblock(src[i, j], false)
+        end
+        return out
+    end
+end
+
+function _pack_flat_entries(t::AbstractBlockTensorMap, contract_codomain::Bool, adj::Bool)
+    sz = size(t)
+    lin_cod = LinearIndices(TT.getindices(sz, codomainind(t)))
+    lin_dom = LinearIndices(TT.getindices(sz, domainind(t)))
+    first_pair = first(nonzero_pairs(t))
+    FB = typeof(_flatblock(last(first_pair), adj))
+    entries = Vector{Tuple{Int, Int, FB}}(undef, nonzero_length(t))
+    idx = 0
+    @inbounds for (I, v) in nonzero_pairs(t)
+        idx += 1
+        r = lin_cod[TT.getindices(I.I, codomainind(t))...]
+        c = lin_dom[TT.getindices(I.I, domainind(t))...]
+        k, o = contract_codomain ? (r, c) : (c, r)
+        entries[idx] = (k, o, _flatblock(v, adj))
+    end
+    return entries
+end
+
+@noinline function _flat_dense_mul!(
+        flatC::Matrix{_FlatBlock{AC, BS}},
+        flatA::Matrix{_FlatBlock{AA, BS}},
+        flatB::Matrix{_FlatBlock{AB, BS}},
+        α::TC,
+    ) where {AC, AA, AB, BS, TC}
+    mC, nC = size(flatC)
+    K = size(flatA, 2)
+    @inbounds for j in 1:nC, k in 1:K
+        b = flatB[k, j]
+        for i in 1:mC
+            _sector_gemm!(flatC[i, j], flatA[i, k], b, α)
+        end
+    end
+    return nothing
+end
+
+@noinline function _flat_sparse_to_dense_mul!(
+        flatC::Matrix{_FlatBlock{AC, BS}},
+        entriesA::Vector{Tuple{Int, Int, _FlatBlock{AA, BS}}},
+        entriesB::Vector{Tuple{Int, Int, _FlatBlock{AB, BS}}},
+        α::TC,
+    ) where {AC, AA, AB, BS, TC}
+    sort!(entriesA; by = first)
+    sort!(entriesB; by = first)
+    nA, nB = length(entriesA), length(entriesB)
+    iA = iB = 1
+    @inbounds while iA <= nA && iB <= nB
+        kA = entriesA[iA][1]
+        kB = entriesB[iB][1]
+        if kA == kB
+            jA = iA
+            while jA < nA && entriesA[jA + 1][1] == kA
+                jA += 1
+            end
+            jB = iB
+            while jB < nB && entriesB[jB + 1][1] == kB
+                jB += 1
+            end
+            for pB in iB:jB
+                _, col, blkB = entriesB[pB]
+                for pA in iA:jA
+                    _, row, blkA = entriesA[pA]
+                    _sector_gemm!(flatC[row, col], blkA, blkB, α)
+                end
+            end
+            iA = jA + 1
+            iB = jB + 1
+        elseif kA < kB
+            iA += 1
+        else
+            iB += 1
+        end
+    end
+    return nothing
+end
+
+@noinline function _flat_sparse_output_lins(
+        entriesA::Vector{Tuple{Int, Int, _FlatBlock{AA, BS}}},
+        entriesB::Vector{Tuple{Int, Int, _FlatBlock{AB, BS}}},
+        mC::Int,
+    ) where {AA, AB, BS}
+    sort!(entriesA; by = first)
+    sort!(entriesB; by = first)
+    lins = Set{Int}()
+    nA, nB = length(entriesA), length(entriesB)
+    iA = iB = 1
+    @inbounds while iA <= nA && iB <= nB
+        kA = entriesA[iA][1]
+        kB = entriesB[iB][1]
+        if kA == kB
+            jA = iA
+            while jA < nA && entriesA[jA + 1][1] == kA
+                jA += 1
+            end
+            jB = iB
+            while jB < nB && entriesB[jB + 1][1] == kB
+                jB += 1
+            end
+            for pB in iB:jB
+                col = entriesB[pB][2]
+                col_off = (col - 1) * mC
+                for pA in iA:jA
+                    row = entriesA[pA][2]
+                    push!(lins, row + col_off)
+                end
+            end
+            iA = jA + 1
+            iB = jB + 1
+        elseif kA < kB
+            iA += 1
+        else
+            iB += 1
+        end
+    end
+    return lins
+end
+
+@noinline function _flat_sparse_to_sparse_mul!(
+        flatC::Dict{Int, _FlatBlock{AC, BS}},
+        entriesA::Vector{Tuple{Int, Int, _FlatBlock{AA, BS}}},
+        entriesB::Vector{Tuple{Int, Int, _FlatBlock{AB, BS}}},
+        mC::Int,
+        α::TC,
+    ) where {AC, AA, AB, BS, TC}
+    nA, nB = length(entriesA), length(entriesB)
+    iA = iB = 1
+    @inbounds while iA <= nA && iB <= nB
+        kA = entriesA[iA][1]
+        kB = entriesB[iB][1]
+        if kA == kB
+            jA = iA
+            while jA < nA && entriesA[jA + 1][1] == kA
+                jA += 1
+            end
+            jB = iB
+            while jB < nB && entriesB[jB + 1][1] == kB
+                jB += 1
+            end
+            for pB in iB:jB
+                _, col, blkB = entriesB[pB]
+                col_off = (col - 1) * mC
+                for pA in iA:jA
+                    _, row, blkA = entriesA[pA]
+                    _sector_gemm!(flatC[row + col_off], blkA, blkB, α)
+                end
+            end
+            iA = jA + 1
+            iB = jB + 1
+        elseif kA < kB
+            iA += 1
+        else
+            iB += 1
+        end
+    end
+    return nothing
+end
+
+function _flat_block_mul!(
+        C::AbstractBlockTensorMap,
+        A::AbstractBlockTensorMap, adjA::Bool,
+        B::AbstractBlockTensorMap, adjB::Bool,
+        α::TC,
+    ) where {TC}
+    (nonzero_length(A) == 0 || nonzero_length(B) == 0 || length(C) == 0) && return C
+    if C isa BlockTensorMap && A isa BlockTensorMap && B isa BlockTensorMap
+        flatC = _pack_flat_dense(C, false)
+        flatA = _pack_flat_dense(A, adjA)
+        flatB = _pack_flat_dense(B, adjB)
+        _flat_dense_mul!(flatC, flatA, flatB, α)
+        return C
+    end
+    entriesA = _pack_flat_entries(A, adjA, adjA)
+    entriesB = _pack_flat_entries(B, !adjB, adjB)
+    if C isa BlockTensorMap
+        flatC = _pack_flat_dense(C, false)
+        _flat_sparse_to_dense_mul!(flatC, entriesA, entriesB, α)
+        return C
+    end
+    mC, _ = _mat_dims(C)
+    out_lins = _flat_sparse_output_lins(entriesA, entriesB, mC)
+    isempty(out_lins) && return C
+    cartC = CartesianIndices(size(C))
+    first_lin = first(out_lins)
+    IC1 = cartC[first_lin]
+    cblk1 = if haskey(C, IC1)
+        C[IC1]
+    else
+        b = zerovector!(newblock(C, IC1))
+        C[IC1] = b
+        b
+    end
+    fb1 = _flatblock(cblk1, false)
+    flatC = Dict{Int, typeof(fb1)}()
+    sizehint!(flatC, length(out_lins))
+    flatC[first_lin] = fb1
+    for lin in out_lins
+        lin == first_lin && continue
+        IC = cartC[lin]
+        cblk = if haskey(C, IC)
+            C[IC]
+        else
+            b = zerovector!(newblock(C, IC))
+            C[IC] = b
+            b
+        end
+        flatC[lin] = _flatblock(cblk, false)
+    end
+    _flat_sparse_to_sparse_mul!(flatC, entriesA, entriesB, mC, α)
+    return C
+end
+
+struct _SelectKey{P}
+    inds::P
+end
+@inline (f::_SelectKey)(I::CartesianIndex) = CartesianIndex(TT.getindices(I.I, f.inds))
+
+# Generic fallback for `BraidingTensor` / non-`BlasFloat` / mixed scalars / abstract eltypes
+function _generic_block_mul!(
+        C::AbstractBlockTensorMap,
+        A::AbstractBlockTensorMap, adjA::Bool,
+        B::AbstractBlockTensorMap, adjB::Bool,
+        α::Number,
+    )
+    (nonzero_length(A) == 0 || nonzero_length(B) == 0) && return C
+    codA = adjA ? domainind(A) : codomainind(A)
+    domA = adjA ? codomainind(A) : domainind(A)
+    codB = adjB ? domainind(B) : codomainind(B)
+    domB = adjB ? codomainind(B) : domainind(B)
+
+    selA = _SelectKey(domA)
+    selB = _SelectKey(codB)
+    keysA = sort!(vec(collect(nonzero_keys(A))); by = selA)
+    keysB = sort!(vec(collect(nonzero_keys(B))); by = selB)
 
     iA = iB = 1
     @inbounds while iA <= length(keysA) && iB <= length(keysB)
-        IA = keysA[iA]
-        IB = keysB[iB]
-        IAc = CartesianIndex(TT.getindices(IA.I, domainind(A)))
-        IBc = CartesianIndex(TT.getindices(IB.I, codomainind(B)))
+        IAc = selA(keysA[iA])
+        IBc = selB(keysB[iB])
         if IAc == IBc
             Ic = IAc
             jA = iA
-            while jA < length(keysA)
-                if CartesianIndex(TT.getindices(keysA[jA + 1].I, domainind(A))) == Ic
-                    jA += 1
-                else
-                    break
-                end
+            while jA < length(keysA) && selA(keysA[jA + 1]) == Ic
+                jA += 1
             end
             jB = iB
-            while jB < length(keysB)
-                if CartesianIndex(TT.getindices(keysB[jB + 1].I, codomainind(B))) == Ic
-                    jB += 1
-                else
-                    break
-                end
+            while jB < length(keysB) && selB(keysB[jB + 1]) == Ic
+                jB += 1
             end
-            rA = iA:jA
-            rB = iB:jB
-            if length(rA) < length(rB)
-                for kB in rB
+            for kA in iA:jA
+                IA = keysA[kA]
+                IAo = CartesianIndex(TT.getindices(IA.I, codA))
+                vA = adjA ? adjoint(A[IA]) : A[IA]
+                for kB in iB:jB
                     IB = keysB[kB]
-                    IBo = CartesianIndex(TT.getindices(IB.I, domainind(B)))
-                    vB = B[IB]
-                    for kA in rA
-                        IA = keysA[kA]
-                        IAo = CartesianIndex(TT.getindices(IA.I, codomainind(A)))
-                        IABo = CartesianIndex(IAo, IBo)
-                        IC = CartesianIndex(TT.getindices(IABo.I, allind(C)))
-                        vA = A[IA]
-                        increasemulindex!(C, vA, vB, α, One(), IC)
-                    end
-                end
-            else
-                for kA in rA
-                    IA = keysA[kA]
-                    IAo = CartesianIndex(TT.getindices(IA.I, codomainind(A)))
-                    vA = A[IA]
-                    for kB in rB
-                        IB = keysB[kB]
-                        IBo = CartesianIndex(TT.getindices(IB.I, domainind(B)))
-                        vB = B[IB]
-                        IABo = CartesianIndex(IAo, IBo)
-                        IC = CartesianIndex(TT.getindices(IABo.I, allind(C)))
-                        increasemulindex!(C, vA, vB, α, One(), IC)
-                    end
+                    IBo = CartesianIndex(TT.getindices(IB.I, domB))
+                    vB = adjB ? adjoint(B[IB]) : B[IB]
+                    IC = CartesianIndex(IAo, IBo)
+                    increasemulindex!(C, vA, vB, α, One(), IC)
                 end
             end
             iA = jA + 1
@@ -108,11 +454,41 @@ function LinearAlgebra.mul!(
             iB += 1
         end
     end
-
     return C
 end
 
-@inline function increasemulindex!(
+function _block_mul!(
+        C::AbstractBlockTensorMap,
+        A::AbstractBlockTensorMap, adjA::Bool,
+        B::AbstractBlockTensorMap, adjB::Bool,
+        α::Number, β::Number,
+    )
+    VA = adjA ? adjoint(space(A)) : space(A)
+    VB = adjB ? adjoint(space(B)) : space(B)
+    _check_mul_spaces(space(C), VA, VB)
+
+    if iszero(β)
+        zerovector!(C)
+    elseif !isone(β)
+        scale!(C, β)
+    end
+    iszero(α) && return C
+
+    if _can_flat_mul(C, A, B, α)
+        α′ = _norm_alpha(scalartype(C), α)
+        return _flat_block_mul!(C, A, adjA, B, adjB, α′)
+    end
+    return _generic_block_mul!(C, A, adjA, B, adjB, α)
+end
+
+function LinearAlgebra.mul!(
+        C::AbstractBlockTensorMap, A::AbstractBlockTensorMap, B::AbstractBlockTensorMap,
+        α::Number, β::Number,
+    )
+    return _block_mul!(C, A, false, B, false, α, β)
+end
+
+@noinline function increasemulindex!(
         C::AbstractBlockTensorMap, A::AbstractTensorMap, B::AbstractTensorMap,
         α::Number, β::Number, I,
     )

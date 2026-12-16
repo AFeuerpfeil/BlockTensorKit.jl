@@ -43,20 +43,40 @@ end
 
 function VI.add!(ty::AbstractBlockTensorMap, tx::AbstractBlockTensorMap, α::Number, β::Number)
     space(ty) == space(tx) || throw(SpaceMismatch("$(space(ty)) ≠ $(space(tx))"))
-    _scale_untouched!(ty, tx, β)
-    for (I, v) in nonzero_pairs(tx)
-        _addblock!((y, γ) -> add!!(y, v, α, γ), ty, I, β)
+    TC = scalartype(ty)
+    α′ = _norm_alpha(TC, α)
+    β′ = _norm_beta(TC, β)
+    _scale_untouched!(ty, tx, β′)
+    if iszero(β′)
+        for (I, v) in nonzero_pairs(tx)
+            _addblock!((y, γ) -> add!!(y, v, α′, γ), ty, I, Zero())
+        end
+    else
+        for (I, v) in nonzero_pairs(tx)
+            _addblock!((y, γ) -> add!!(y, v, α′, γ), ty, I, β′)
+        end
     end
     return ty
 end
 
+# scalar normalization to prevent specialization explosion on One/Zero/Bool/Int/Float
+@inline _norm_alpha(::Type{T}, ::One) where {T <: Number} = one(T)
+@inline _norm_alpha(::Type{T}, ::Zero) where {T <: Number} = zero(T)
+@inline _norm_alpha(::Type{T}, α::Number) where {T <: Number} =
+    (α isa Real || T <: Complex) ? convert(T, α) : α
+
+@inline _norm_beta(::Type{T}, ::Zero) where {T <: Number} = Zero()
+@inline _norm_beta(::Type{T}, ::One) where {T <: Number} = one(T)
+@inline _norm_beta(::Type{T}, β::Number) where {T <: Number} =
+    (β isa Real || T <: Complex) ? convert(T, β) : β
+
 # blockwise updates
 # -----------------
 @inline function _addblock!(
-        f, t::AbstractBlockTensorMap, I::CartesianIndex, β::Number = One(), allocator = nothing
+        f, t::AbstractBlockTensorMap, I::CartesianIndex, β::Number = one(scalartype(t)), allocator = nothing
     )
     t[I] = if haskey(t, I)
-        f(t[I], isone(β) ? One() : β)
+        iszero(β) ? f(t[I], Zero()) : f(t[I], β)
     else
         f(newblock(t, I, allocator), Zero())
     end

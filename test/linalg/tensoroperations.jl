@@ -284,3 +284,151 @@ end
         end
     end
 end
+
+@testset "Minimal specialization: flat mul!, zero-copy adjoint, mixed, GPU, dim & compose" begin
+    using Adapt
+    using JLArrays
+    using VectorInterface: One, Zero
+
+    # Decision 2 invariant: adjoint stays AbstractBlockTensorMap
+    V1 = SumSpace(ℂ^2, ℂ^1)
+    V2 = SumSpace(ℂ^1, ℂ^2)'
+    V3 = SumSpace(ℂ^2, ℂ^2)
+    t_dense = randn(ComplexF64, V1 ⊗ V2 ← V3)
+    @test t_dense' isa AbstractBlockTensorMap
+    t_sparse = sprand(ComplexF64, V1 ⊗ V2 ← V3, 0.6)
+    @test t_sparse' isa AbstractBlockTensorMap
+
+    # Zero-copy adjoint contractions across Trivial, U1Irrep, SU2Irrep, and FermionParity
+    Vu = Vect[U1Irrep](0 => 1, 1 => 2) ⊞ Vect[U1Irrep](-1 => 1, 0 => 1)
+    Vs = Vect[SU2Irrep](0 => 1, 1 // 2 => 1) ⊞ Vect[SU2Irrep](1 // 2 => 1, 1 => 1)
+    Vf = Vect[FermionParity](0 => 1, 1 => 1) ⊞ Vect[FermionParity](0 => 2, 1 => 1)
+
+    for (name, Va, Vb, Vc) in (
+            ("Trivial", V1, V2, V3),
+            ("U1Irrep", Vu, Vu', Vu),
+            ("SU2Irrep", Vs, Vs', Vs),
+            ("FermionParity", Vf, Vf', Vf),
+        )
+        @testset "zero-copy adjoint & flat mul! ($name)" begin
+            for Asparse in (false, true), Bsparse in (false, true), Csparse in (false, true)
+                WA = Va ⊗ Vb ← Vc
+                WB = Va ⊗ Vb ← Va
+                WC = Vc ← Va
+                A = Asparse ? sprand(ComplexF64, WA, 0.6) : randn(ComplexF64, WA)
+                B = Bsparse ? sprand(ComplexF64, WB, 0.6) : randn(ComplexF64, WB)
+                Ad, Bd = convert(TensorMap, A), convert(TensorMap, B)
+
+                # Zero-copy conjA (pA == (domainind(A), codomainind(A)))
+                @tensor C1[a; b] := conj(A[x, y, a]) * B[x, y, b]
+                @tensor C2[a; b] := conj(Ad[x, y, a]) * Bd[x, y, b]
+                @test convert(TensorMap, C1) ≈ C2
+
+                # Zero-copy conjB (pB == (domainind(B), codomainind(B)))
+                @tensor D1[a; b] := A[x, y, a] * conj(B[x, y, b])
+                @tensor D2[a; b] := Ad[x, y, a] * conj(Bd[x, y, b])
+                @test convert(TensorMap, D1) ≈ D2
+
+                # Both conjA and conjB
+                WA2 = Vc ← Va ⊗ Vb
+                A2 = Asparse ? sprand(ComplexF64, WA2, 0.6) : randn(ComplexF64, WA2)
+                A2d = convert(TensorMap, A2)
+                @tensor E1[a; b] := conj(A2[a, x, y]) * conj(B[x, y, b])
+                @tensor E2[a; b] := conj(A2d[a, x, y]) * conj(Bd[x, y, b])
+                @test convert(TensorMap, E1) ≈ E2
+
+                # Direct mul! with AdjointTensorMap leaves in C, A, B + NaN safety + α=0
+                C = Csparse ? sprand(ComplexF64, WC, 0.5) : randn(ComplexF64, WC)
+                Cd = convert(TensorMap, C)
+                α, β = randn(ComplexF64), randn(ComplexF64)
+                mul!(C, A', B, α, β)
+                mul!(Cd, Ad', Bd, α, β)
+                @test convert(TensorMap, C) ≈ Cd
+
+                # NaN safety with β = 0.0 and β = Zero()
+                C_nan = Csparse ? sprand(ComplexF64, WC, 0.5) : randn(ComplexF64, WC)
+                scale!(C_nan, NaN)
+                mul!(C_nan, A', B, One(), 0.0)
+                @test convert(TensorMap, C_nan) ≈ Ad' * Bd
+
+                # Adjoint destination C' (BlockTensorMap{AdjointTensorMap})
+                if !Csparse
+                    Cadj = randn(ComplexF64, WC')
+                    Cadjd = convert(TensorMap, Cadj)
+                    mul!(Cadj', A', B, α, β)
+                    mul!(Cadjd', Ad', Bd, α, β)
+                    @test convert(TensorMap, Cadj) ≈ Cadjd
+                end
+            end
+
+            # dim(BlockTensorMap) & dim(TensorMapSumSpace) match TensorMap
+            W = Va ⊗ Vb ← Vc
+            t = randn(ComplexF64, W)
+            @test dim(t) == dim(W) == dim(convert(TensorMap, t))
+            ts = sprand(ComplexF64, W, 0.5)
+            @test dim(ts) == dim(W) == dim(convert(TensorMap, ts))
+        end
+    end
+
+    # Mixed TensorMap / AbstractBlockTensorMap contraction + scoped compose
+    @testset "mixed TensorMap & BlockTensorMap + scoped compose" begin
+        Wp1 = ℂ^2 ⊗ ℂ^3 ← ℂ^2
+        Ws1 = SumSpace(ℂ^2) ⊗ SumSpace(ℂ^3) ← SumSpace(ℂ^2, ℂ^1)
+        Ws2 = SumSpace(ℂ^2, ℂ^1) ← SumSpace(ℂ^2)
+        Wp2 = ℂ^2 ← ℂ^4
+        @test TensorKit.compose(Ws1, Ws2) == (SumSpace(ℂ^2) ⊗ SumSpace(ℂ^3) ← SumSpace(ℂ^2))
+        @test TensorKit.compose(Ws2, Wp2) == (SumSpace(ℂ^2, ℂ^1) ← SumSpace(ℂ^4))
+        @test TensorKit.compose(Wp1, Ws2') == (SumSpace(ℂ^2) ⊗ SumSpace(ℂ^3) ← SumSpace(ℂ^2, ℂ^1))
+
+        A_tm = randn(ComplexF64, Wp1)
+        B_blk = randn(ComplexF64, SumSpace(ℂ^2) ← SumSpace(ℂ^2, ℂ^1))
+        @tensor C_mix[a, b; c] := A_tm[a, b, k] * B_blk[k, c]
+        @tensor C_ref[a, b; c] := A_tm[a, b, k] * convert(TensorMap, B_blk)[k, c]
+        @test convert(TensorMap, C_mix) ≈ C_ref
+
+        # AdjointBlockTensorMap destination in tensorcontract!
+        D_dst = randn(ComplexF64, (SumSpace(ℂ^2, ℂ^1) ← SumSpace(ℂ^2) ⊗ SumSpace(ℂ^3)))
+        D_ref = convert(TensorMap, D_dst)
+        C_adj_dst = TensorKit.AdjointTensorMap(D_dst)
+        C_adj_ref = TensorKit.AdjointTensorMap(D_ref)
+        α, β = randn(ComplexF64), randn(ComplexF64)
+        TensorOperations.tensorcontract!(
+            C_adj_dst, A_tm, ((1, 2), (3,)), false, B_blk, ((1,), (2,)), false,
+            ((1, 2), (3,)), α, β, TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+        )
+        TensorOperations.tensorcontract!(
+            C_adj_ref, A_tm, ((1, 2), (3,)), false, convert(TensorMap, B_blk), ((1,), (2,)), false,
+            ((1, 2), (3,)), α, β, TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+        )
+        @test convert(TensorMap, D_dst) ≈ D_ref
+    end
+
+    # Non-BlasFloat / mixed scalar fallback
+    @testset "generic fallback (mixed Float32/Float64)" begin
+        A32 = randn(Float32, V1 ← V2)
+        B64 = randn(Float64, V2 ← V3)
+        C64 = randn(Float64, V1 ← V3)
+        Cd = convert(TensorMap, C64)
+        mul!(C64, A32, B64, 2.0, 0.5)
+        mul!(Cd, convert(TensorMap, A32), convert(TensorMap, B64), 2.0, 0.5)
+        @test convert(TensorMap, C64) ≈ Cd
+    end
+
+    # GPU (JLArrays) flat mul! + zero-copy adjoint contraction (scalar indexing disallowed)
+    @testset "JLArrays GPU-safe flat mul! and tensorcontract!" begin
+        JLArrays.allowscalar(false)
+        for (Va, Vb, Vc) in ((V1, V2, V3), (Vu, Vu', Vu))
+            A_cpu = randn(ComplexF64, Va ⊗ Vb ← Vc)
+            B_cpu = randn(ComplexF64, Va ⊗ Vb ← Va)
+            A_gpu = adapt(JLVector{ComplexF64}, A_cpu)
+            B_gpu = adapt(JLVector{ComplexF64}, B_cpu)
+            C_gpu = adapt(JLVector{ComplexF64}, zeros(ComplexF64, Vc ← Va))
+            mul!(C_gpu, A_gpu', B_gpu, 1.5 + 0.25im, 0.0)
+            @test adapt(Vector{ComplexF64}, C_gpu) ≈ (1.5 + 0.25im) * (A_cpu' * B_cpu)
+
+            @tensor D_gpu[a; b] := conj(A_gpu[x, y, a]) * B_gpu[x, y, b]
+            @tensor D_cpu[a; b] := conj(A_cpu[x, y, a]) * B_cpu[x, y, b]
+            @test adapt(Vector{ComplexF64}, D_gpu) ≈ D_cpu
+        end
+    end
+end

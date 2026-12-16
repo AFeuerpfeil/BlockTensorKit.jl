@@ -7,21 +7,23 @@ function similar_dense(A::BlockMatrix{T, R}) where {T, R}
     return Adense
 end
 
-function copy_dense!(Adense, A)
-    for block_index in Iterators.product(blockaxes(A)...)
-        a = view(A, block_index...)
-        indices = getindex.(axes(A), block_index)
-        Adense[indices...] .= a
+function copy_dense!(Adense, A::AbstractBlockMatrix)
+    rowaxis, colaxis = axes(A)
+    for bj in blockaxes(A, 2), bi in blockaxes(A, 1)
+        a = view(A, bi, bj)
+        isempty(a) && continue
+        copy!(view(Adense, rowaxis[bi], colaxis[bj]), a)
     end
     return Adense
 end
+copy_dense!(Adense, A) = copy!(Adense, A)
 
 function copy_blocks!(A::BlockMatrix, Adense)
-    for block_index in Iterators.product(blockaxes(A)...)
-        a = view(A, block_index...)
+    rowaxis, colaxis = axes(A)
+    for bj in blockaxes(A, 2), bi in blockaxes(A, 1)
+        a = view(A, bi, bj)
         isempty(a) && continue
-        indices = getindex.(axes(A), block_index)
-        a .= view(Adense, indices...)
+        copy!(a, view(Adense, rowaxis[bi], colaxis[bj]))
     end
     return A
 end
