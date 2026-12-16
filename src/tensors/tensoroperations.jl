@@ -422,16 +422,17 @@ function _check_trace_spaces(tdst, tsrc, (p₁, p₂)::Index2Tuple, (q₁, q₂)
     return nothing
 end
 
+@inline _unwrap_trace_src(t::AbstractTensorMap, p::Index2Tuple, q::Index2Tuple, conjA::Bool) =
+    (t, p, q, conjA)
+@inline function _unwrap_trace_src(t::AdjointTensorMap, p::Index2Tuple, q::Index2Tuple, conjA::Bool)
+    return (parent(t), adjointtensorindices(t, p), adjointtensorindices(t, q), !conjA)
+end
+
 @inline function _tensortrace_block!(
         c, vsrc, p::Index2Tuple, q::Index2Tuple, conjA::Bool,
         α::Number, γ::Number, backend, allocator
     )
-    if vsrc isa AdjointTensorMap
-        p = adjointtensorindices(vsrc, p)
-        q = adjointtensorindices(vsrc, q)
-        vsrc = parent(vsrc)
-        conjA = !conjA
-    end
+    vsrc, p, q, conjA = _unwrap_trace_src(vsrc, p, q, conjA)
     if c isa AdjointTensorMap
         cp = parent(c)
         γ′ = γ isa Zero ? Zero() : conj(γ)
@@ -441,14 +442,9 @@ end
     return TO.tensortrace!(c, vsrc, p, q, conjA, α, γ, backend, allocator)
 end
 
-function _block_tensortrace!(
-        tdst::AbstractTensorMap,
-        tsrc::AbstractTensorMap,
-        (p₁, p₂)::Index2Tuple,
-        (q₁, q₂)::Index2Tuple,
-        conjA::Bool,
-        α::Number, β::Number,
-        backend, allocator,
+function _prepare_tensortrace!(
+        tdst::AbstractTensorMap, tsrc::AbstractTensorMap,
+        p::Index2Tuple, q::Index2Tuple, conjA::Bool, α::Number, β::Number
     )
     if !(BraidingStyle(sectortype(tdst)) isa SymmetricBraiding)
         throw(
@@ -457,11 +453,22 @@ function _block_tensortrace!(
             ),
         )
     end
-    _check_trace_spaces(tdst, tsrc, (p₁, p₂), (q₁, q₂), conjA)
-
-    TC = scalartype(tdst)
-    α′ = _norm_alpha(TC, α)
+    _check_trace_spaces(tdst, tsrc, p, q, conjA)
     isone(β) || (iszero(β) ? zerovector!(tdst) : scale!(tdst, β))
+    return _norm_alpha(scalartype(tdst), α)
+end
+
+function _block_tensortrace!(
+        tdst::AbstractTensorMap,
+        tsrc::AbstractTensorMap,
+        (p₁, p₂)::Index2Tuple,
+        (q₁, q₂)::Index2Tuple,
+        conjA::Bool,
+        α′::Number,
+        backend, allocator,
+    )
+    iszero(α′) && return tdst
+    TC = scalartype(tdst)
     if tdst isa AbstractBlockTensorMap && tsrc isa AbstractBlockTensorMap
         p_lin = (p₁..., p₂...)
         @inbounds for (Isrc, vsrc) in nonzero_pairs(tsrc)
@@ -503,13 +510,9 @@ for (TC, TA) in Iterators.product(
         if tdst isa AdjointTensorMap
             tdst, p′, conjA, α, β = parent(tdst), (p′[2], p′[1]), !conjA, conj(α), conj(β)
         end
-        tsrc = A
-        if tsrc isa AdjointTensorMap
-            p′, q = adjointtensorindices(tsrc, p′), adjointtensorindices(tsrc, q)
-            tsrc = parent(tsrc)
-            conjA = !conjA
-        end
-        _block_tensortrace!(tdst, tsrc, p′, q, conjA, α, β, backend, allocator)
+        tsrc, p′, q, conjA = _unwrap_trace_src(A, p′, q, conjA)
+        α′ = _prepare_tensortrace!(tdst, tsrc, p′, q, conjA, α, β)
+        _block_tensortrace!(tdst, tsrc, p′, q, conjA, α′, backend, allocator)
         return C
     end
 end
@@ -522,7 +525,8 @@ function TK.trace_permute!(
         α::Number, β::Number,
         backend::AbstractBackend = TO.DefaultBackend(),
     )
-    return _block_tensortrace!(tdst, tsrc, (p₁, p₂), (q₁, q₂), false, α, β, backend, nothing)
+    α′ = _prepare_tensortrace!(tdst, tsrc, (p₁, p₂), (q₁, q₂), false, α, β)
+    return _block_tensortrace!(tdst, tsrc, (p₁, p₂), (q₁, q₂), false, α′, backend, nothing)
 end
 
 # TensorKit's `planartrace!` only goes through `trace_permute!` for bosonic sectors, the others

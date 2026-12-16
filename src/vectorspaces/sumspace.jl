@@ -175,8 +175,8 @@ function TensorKit.compose(V::TensorMapSumSpace{S}, W::TensorMapSumSpace{S}) whe
     return @invoke TensorKit.compose(V::HomSpace{SumSpace{S}}, W::HomSpace{SumSpace{S}})
 end
 # bit of a hack to make spacechecks happy?
-Base.:(==)(V::SumSpace{S}, W::S) where {S} = ==(promote(V, W)...)
-Base.:(==)(V::S, W::SumSpace{S}) where {S} = ==(promote(V, W)...)
+Base.:(==)(V::SumSpace{S}, W::S) where {S <: ElementarySpace} = ==(promote(V, W)...)
+Base.:(==)(V::S, W::SumSpace{S}) where {S <: ElementarySpace} = ==(promote(V, W)...)
 Base.:(==)(V::ProductSumSpace{S}, W::ProductSpace{S}) where {S <: ElementarySpace} = ==(promote(V, W)...)
 Base.:(==)(V::ProductSpace{S}, W::ProductSumSpace{S}) where {S <: ElementarySpace} = ==(promote(V, W)...)
 function Base.:(==)(V::TensorMapSumSpace{S}, W::TensorMapSpace{S}) where {S <: IndexSpace}

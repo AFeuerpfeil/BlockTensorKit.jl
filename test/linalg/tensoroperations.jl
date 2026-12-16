@@ -463,7 +463,7 @@ end
                     )
                     @test convert(TensorMap, C1) ≈ C1_ref
 
-                    # AdjointBlockTensorMap destination
+                    # AdjointBlockTensorMap & SparseBlockTensorMap{AdjointTensorMap} destinations
                     W_D = TensorOperations.tensoradd_structure(A, p, conjA)'
                     D_dst = Csparse ? sprand(ComplexF64, W_D, 0.5) : randn(ComplexF64, W_D)
                     D_ref = convert(TensorMap, D_dst)
@@ -476,6 +476,21 @@ end
                         TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
                     )
                     @test convert(TensorMap, D_dst) ≈ D_ref
+
+                    if Csparse
+                        for D_sp_adj in (spzeros(ComplexF64, W_D)', sprand(ComplexF64, W_D, 0.5)')
+                            D_sp_ref = convert(TensorMap, D_sp_adj)
+                            TensorOperations.tensoradd!(
+                                D_sp_adj, A, p, conjA, α, β,
+                                TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                            )
+                            TensorOperations.tensoradd!(
+                                D_sp_ref, Ad, p, conjA, α, β,
+                                TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                            )
+                            @test convert(TensorMap, D_sp_adj) ≈ D_sp_ref
+                        end
+                    end
                 end
 
                 # TO.tensortrace! with conjA=true, AdjointBlockTensorMap, and BlockTensorMap{AdjointTensorMap}
@@ -501,7 +516,7 @@ end
                         @test convert(TensorMap, C_tr) ≈ C_tr_d
                     end
 
-                    # AdjointBlockTensorMap destination in tensortrace!
+                    # AdjointBlockTensorMap & SparseBlockTensorMap{AdjointTensorMap} destinations in tensortrace!
                     Wout = TensorOperations.tensoradd_structure(Atr, pt, conjA)
                     D_tr = Csparse ? sprand(ComplexF64, Wout', 0.5) : randn(ComplexF64, Wout')
                     D_tr_d = convert(TensorMap, D_tr)
@@ -515,6 +530,21 @@ end
                         TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
                     )
                     @test convert(TensorMap, D_tr) ≈ D_tr_d
+
+                    if Csparse
+                        for D_tr_sp_adj in (spzeros(ComplexF64, Wout')', sprand(ComplexF64, Wout', 0.5)')
+                            D_tr_sp_ref = convert(TensorMap, D_tr_sp_adj)
+                            TensorOperations.tensortrace!(
+                                D_tr_sp_adj, Atr, pt, qt, conjA, α, β,
+                                TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                            )
+                            TensorOperations.tensortrace!(
+                                D_tr_sp_ref, Atr_d, pt, qt, conjA, α, β,
+                                TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator()
+                            )
+                            @test convert(TensorMap, D_tr_sp_adj) ≈ D_tr_sp_ref
+                        end
+                    end
                 end
 
                 # NaN safety in tensortrace! with β = Zero() and β = 0.0
