@@ -619,4 +619,53 @@ end
         mul!(C_32h_ref, convert(TensorMap, A_32), convert(TensorMap, B_32), 2.0, 0.5)
         @test convert(TensorMap, C_32h) ≈ C_32h_ref
     end
+
+    @testset "symmetric mul! adjoint combinations & unmatched sectors" begin
+        Vu_cod = Vect[U1Irrep](-1 => 1, 0 => 2, 1 => 1, 2 => 1) ⊞ Vect[U1Irrep](0 => 1, 2 => 1)
+        Vu_mid = Vect[U1Irrep](0 => 2, 1 => 1) ⊞ Vect[U1Irrep](-1 => 1, 1 => 2)
+        Vu_dom = Vect[U1Irrep](-1 => 1, 0 => 1, 1 => 2, 2 => 1) ⊞ Vect[U1Irrep](0 => 2, 2 => 1)
+        Vs_cod = Vect[SU2Irrep](0 => 1, 1 // 2 => 1, 1 => 1) ⊞ Vect[SU2Irrep](1 // 2 => 1, 3 // 2 => 1)
+        Vs_mid = Vect[SU2Irrep](0 => 1, 1 // 2 => 2) ⊞ Vect[SU2Irrep](1 // 2 => 1)
+        Vs_dom = Vect[SU2Irrep](0 => 2, 1 // 2 => 1, 3 // 2 => 1) ⊞ Vect[SU2Irrep](1 => 1, 3 // 2 => 1)
+        Vf_cod = Vect[FermionParity](0 => 2, 1 => 1) ⊞ Vect[FermionParity](0 => 1, 1 => 2)
+        Vf_mid = Vect[FermionParity](0 => 1, 1 => 1) ⊞ Vect[FermionParity](0 => 2)
+        Vf_dom = Vect[FermionParity](0 => 1, 1 => 2) ⊞ Vect[FermionParity](1 => 2)
+
+        for (Vcod, Vmid, Vdom) in (
+                (Vu_cod, Vu_mid, Vu_dom),
+                (Vs_cod, Vs_mid, Vs_dom),
+                (Vf_cod, Vf_mid, Vf_dom),
+            )
+            for Asparse in (false, true), Bsparse in (false, true)
+                A = Asparse ? sprand(ComplexF64, Vcod ← Vmid, 0.7) : randn(ComplexF64, Vcod ← Vmid)
+                B = Bsparse ? sprand(ComplexF64, Vmid ← Vdom, 0.7) : randn(ComplexF64, Vmid ← Vdom)
+                Aa = Asparse ? sprand(ComplexF64, Vmid ← Vcod, 0.7) : randn(ComplexF64, Vmid ← Vcod)
+                Ba = Bsparse ? sprand(ComplexF64, Vdom ← Vmid, 0.7) : randn(ComplexF64, Vdom ← Vmid)
+                Ad, Bd = convert(TensorMap, A), convert(TensorMap, B)
+                Aad, Bad = convert(TensorMap, Aa), convert(TensorMap, Ba)
+
+                for (opA, opAd, opB, opBd) in (
+                        (A, Ad, B, Bd),
+                        (Aa', Aad', B, Bd),
+                        (A, Ad, Ba', Bad'),
+                        (Aa', Aad', Ba', Bad'),
+                    )
+                    α = randn(ComplexF64)
+                    # β = one keeps unmatched sectors in C untouched
+                    C0 = randn(ComplexF64, Vcod ← Vdom)
+                    C0d = convert(TensorMap, C0)
+                    mul!(C0, opA, opB, α, one(ComplexF64))
+                    mul!(C0d, opAd, opBd, α, one(ComplexF64))
+                    @test convert(TensorMap, C0) ≈ C0d
+
+                    # Adjoint destination C' with β = one
+                    Cadj = randn(ComplexF64, Vdom ← Vcod)
+                    Cadjd = convert(TensorMap, Cadj)
+                    mul!(Cadj', opA, opB, α, one(ComplexF64))
+                    mul!(Cadjd', opAd, opBd, α, one(ComplexF64))
+                    @test convert(TensorMap, Cadj) ≈ Cadjd
+                end
+            end
+        end
+    end
 end

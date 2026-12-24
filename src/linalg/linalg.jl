@@ -130,34 +130,42 @@ function _sector_gemm!(
             conj(α),
         )
     end
-    pC = pairs(c.bs)
-    pA = pairs(a.bs)
-    pB = pairs(b.bs)
-    nextC = iterate(pC)
-    nextA = iterate(pA)
-    nextB = iterate(pB)
-    β = one(TC)
-    @inbounds while !isnothing(nextC) && !isnothing(nextA) && !isnothing(nextB)
-        (cC, (szC, rC)), stateC = nextC
-        (cA, (szA, rA)), stateA = nextA
-        (cB, (szB, rB)), stateB = nextB
-        if cA == cC && cB == cC
-            MC = reshape(view(c.data, rC), szC)
-            MA = reshape(view(a.data, rA), szA)
-            MB = reshape(view(b.data, rB), szB)
-            _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, β)
-            nextA = iterate(pA, stateA)
-            nextB = iterate(pB, stateB)
-            nextC = iterate(pC, stateC)
-        elseif cA < cC
-            nextA = iterate(pA, stateA)
-        elseif cB < cC
-            nextB = iterate(pB, stateB)
-        else
-            nextC = iterate(pC, stateC)
+    @static if isdefined(TK, :_dense_block_mul!)
+        # Delegate to TensorKit._dense_block_mul! so GPU backends (TensorKitCUDAExt)
+        # automatically accelerate symmetric BlockTensorMap / SparseBlockTensorMap GEMMs.
+        return TK._dense_block_mul!(
+            c.data, c.bs, a.data, a.bs, a.adj, b.data, b.bs, b.adj, α, one(TC)
+        )
+    else
+        pC = pairs(c.bs)
+        pA = pairs(a.bs)
+        pB = pairs(b.bs)
+        nextC = iterate(pC)
+        nextA = iterate(pA)
+        nextB = iterate(pB)
+        β = one(TC)
+        @inbounds while !isnothing(nextC) && !isnothing(nextA) && !isnothing(nextB)
+            (cC, (szC, rC)), stateC = nextC
+            (cA, (szA, rA)), stateA = nextA
+            (cB, (szB, rB)), stateB = nextB
+            if cA == cC && cB == cC
+                MC = reshape(view(c.data, rC), szC)
+                MA = reshape(view(a.data, rA), szA)
+                MB = reshape(view(b.data, rB), szB)
+                _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, β)
+                nextA = iterate(pA, stateA)
+                nextB = iterate(pB, stateB)
+                nextC = iterate(pC, stateC)
+            elseif cA < cC
+                nextA = iterate(pA, stateA)
+            elseif cB < cC
+                nextB = iterate(pB, stateB)
+            else
+                nextC = iterate(pC, stateC)
+            end
         end
+        return nothing
     end
-    return nothing
 end
 
 @inline function _mat_dims(t::AbstractBlockTensorMap)
