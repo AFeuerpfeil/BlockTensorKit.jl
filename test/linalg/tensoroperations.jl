@@ -285,6 +285,278 @@ end
     end
 end
 
+struct InjectedAllocError <: Exception
+    n::Int
+end
+struct InjectedFreeError <: Exception end
+
+mutable struct StrictTrackingAllocator{Inner}
+    inner::Inner
+    allocs::Int
+    frees::Int
+    live::IdSet{Any}
+    double_frees::Int
+    checkpoints::Int
+    resets::Int
+    fail_on::Int
+end
+function StrictTrackingAllocator(inner = TensorOperations.BufferAllocator(); fail_on::Int = 0)
+    return StrictTrackingAllocator{typeof(inner)}(
+        inner, 0, 0, IdSet{Any}(), 0, 0, 0, fail_on
+    )
+end
+function _reset_counts!(a::StrictTrackingAllocator; fail_on::Int = 0)
+    a.allocs = 0
+    a.frees = 0
+    empty!(a.live)
+    a.double_frees = 0
+    a.checkpoints = 0
+    a.resets = 0
+    a.fail_on = fail_on
+    return a
+end
+function _is_balanced(a::StrictTrackingAllocator)
+    return a.allocs == a.frees && isempty(a.live) && a.double_frees == 0 &&
+        a.checkpoints == a.resets
+end
+function TensorOperations.tensoralloc(
+        ::Type{A}, structure, istemp::Val{true}, alloc::StrictTrackingAllocator
+    ) where {A <: AbstractArray}
+    if alloc.fail_on > 0 && alloc.allocs + 1 == alloc.fail_on
+        throw(InjectedAllocError(alloc.allocs + 1))
+    end
+    buf = TensorOperations.tensoralloc(A, structure, istemp, alloc.inner)
+    alloc.allocs += 1
+    push!(alloc.live, buf)
+    return buf
+end
+function TensorOperations.tensoralloc(
+        ::Type{A}, structure, istemp::Val{false}, alloc::StrictTrackingAllocator
+    ) where {A <: AbstractArray}
+    return TensorOperations.tensoralloc(A, structure, istemp, alloc.inner)
+end
+function TensorOperations.tensorfree!(buf::AbstractArray, alloc::StrictTrackingAllocator)
+    alloc.frees += 1
+    if buf in alloc.live
+        delete!(alloc.live, buf)
+    else
+        alloc.double_frees += 1
+    end
+    return TensorOperations.tensorfree!(buf, alloc.inner)
+end
+function TensorOperations.allocator_checkpoint!(alloc::StrictTrackingAllocator)
+    alloc.checkpoints += 1
+    return TensorOperations.allocator_checkpoint!(alloc.inner)
+end
+function TensorOperations.allocator_reset!(alloc::StrictTrackingAllocator, cp)
+    alloc.resets += 1
+    return TensorOperations.allocator_reset!(alloc.inner, cp)
+end
+
+struct ThrowOnFirstFreeAllocator{T}
+    inner::T
+    armed::Base.RefValue{Bool}
+end
+TensorOperations.tensoralloc(::Type{A}, s, t::Val{true}, a::ThrowOnFirstFreeAllocator) where {A <: AbstractArray} =
+    TensorOperations.tensoralloc(A, s, t, a.inner)
+TensorOperations.tensoralloc(::Type{A}, s, t::Val{false}, a::ThrowOnFirstFreeAllocator) where {A <: AbstractArray} =
+    TensorOperations.tensoralloc(A, s, t, a.inner)
+TensorOperations.allocator_checkpoint!(a::ThrowOnFirstFreeAllocator) =
+    TensorOperations.allocator_checkpoint!(a.inner)
+TensorOperations.allocator_reset!(a::ThrowOnFirstFreeAllocator, cp) =
+    TensorOperations.allocator_reset!(a.inner, cp)
+function TensorOperations.tensorfree!(buf::AbstractArray, a::ThrowOnFirstFreeAllocator)
+    TensorOperations.tensorfree!(buf, a.inner)
+    if a.armed[]
+        a.armed[] = false
+        throw(InjectedFreeError())
+    end
+    return nothing
+end
+
+function _check_balanced_and_exception_safe(f; min_allocs::Int = 1)
+    buf = TensorOperations.BufferAllocator()
+    alloc = StrictTrackingAllocator(buf)
+    f(alloc)
+    total = alloc.allocs
+    @test total >= min_allocs
+    @test _is_balanced(alloc)
+    @test isempty(buf)
+
+    for k in 1:total
+        _reset_counts!(alloc; fail_on = k)
+        threw = false
+        try
+            f(alloc)
+        catch e
+            if e isa InjectedAllocError
+                threw = e.n == k
+            else
+                rethrow()
+            end
+        end
+        @test threw
+        @test alloc.allocs == k - 1
+        @test _is_balanced(alloc)
+        @test isempty(buf)
+    end
+    return total
+end
+
+@testset "StrictTrackingAllocator: exception safety, nested finally, Block & Sparse" begin
+    V1 = SumSpace(ℂ^2, ℂ^1)
+    V2 = SumSpace(ℂ^1, ℂ^2)
+    V3 = SumSpace(ℂ^2, ℂ^1)
+    V4 = SumSpace(ℂ^1, ℂ^2)
+    V5 = SumSpace(ℂ^2, ℂ^1)
+
+    for sparse in (false, true)
+        mk(s) = sparse ? sprand(Float64, s, 1.0) : randn(Float64, s)
+
+        # copyA = true, copyB = true, copyC = true
+        A = mk(V1 ⊗ V3 ⊗ V2)
+        B = mk(V4 ⊗ V3' ⊗ V5)
+        @tensor Cref[a e; b d] := A[a c b] * B[d c e]
+        C = similar(Cref)
+        pA, pB, pAB = ((1, 3), (2,)), ((2,), (1, 3)), ((1, 4), (2, 3))
+        _check_balanced_and_exception_safe(; min_allocs = 3) do alloc
+            zerovector!(C)
+            TensorOperations.tensorcontract!(
+                C, A, pA, false, B, pB, false, pAB,
+                1.0, 0.0, TensorOperations.DefaultBackend(), alloc
+            )
+            @test convert(TensorMap, C) ≈ convert(TensorMap, Cref)
+        end
+
+        # Operation-level exception (unknown backend after Anew/Bnew alloc)
+        buf = TensorOperations.BufferAllocator()
+        alloc = StrictTrackingAllocator(buf)
+        @test_throws ArgumentError TensorOperations.tensorcontract!(
+            C, A, pA, false, B, pB, false, pAB,
+            1.0, 0.0, TensorOperations.NoBackend(), alloc
+        )
+        @test alloc.allocs >= 1
+        @test _is_balanced(alloc)
+        @test isempty(buf)
+
+        # ThrowOnFirstFreeAllocator: remaining frees and allocator_reset! still execute
+        buf2 = TensorOperations.BufferAllocator()
+        ta = ThrowOnFirstFreeAllocator(StrictTrackingAllocator(buf2), Ref(true))
+        @test_throws InjectedFreeError TensorOperations.tensorcontract!(
+            C, A, pA, false, B, pB, false, pAB,
+            1.0, 0.0, TensorOperations.DefaultBackend(), ta
+        )
+        @test ta.inner.allocs >= 3
+        @test _is_balanced(ta.inner)
+        @test isempty(buf2)
+
+        # Direct ThrowOnFirstFree on tensoralloc(SparseBlockTensorMap) via tensoralloc_contract rollback
+        buf5 = TensorOperations.BufferAllocator()
+        ta5 = ThrowOnFirstFreeAllocator(StrictTrackingAllocator(buf5, fail_on = 3), Ref(true))
+        if sparse
+            cp5 = TensorOperations.allocator_checkpoint!(ta5)
+            try
+                @test_throws InjectedFreeError TensorOperations.tensoralloc_contract(
+                    Float64, A, pA, false, B, pB, false, pAB, Val(true), ta5
+                )
+            finally
+                TensorOperations.allocator_reset!(ta5, cp5)
+            end
+            @test ta5.inner.allocs == 2
+            @test _is_balanced(ta5.inner)
+            @test isempty(buf5)
+        end
+
+        # Mixed copy flags: copyA = false, copyB = true, copyC = false & copyC = true
+        Am = mk(V1 ⊗ V2 ← V3)
+        Bm = mk(V4 ⊗ V3 ⊗ V5)
+        @tensor Cm0ref[a b; d e] := Am[a b; c] * Bm[d c e]
+        Cm0 = similar(Cm0ref)
+        _check_balanced_and_exception_safe(; min_allocs = 1) do alloc
+            zerovector!(Cm0)
+            TensorOperations.tensorcontract!(
+                Cm0, Am, ((1, 2), (3,)), false, Bm, ((2,), (1, 3)), false, ((1, 2), (3, 4)),
+                1.0, 0.0, TensorOperations.DefaultBackend(), alloc
+            )
+            @test convert(TensorMap, Cm0) ≈ convert(TensorMap, Cm0ref)
+        end
+        @tensor Cm1ref[a e; b d] := Am[a b; c] * Bm[d c e]
+        Cm1 = similar(Cm1ref)
+        _check_balanced_and_exception_safe(; min_allocs = 2) do alloc
+            zerovector!(Cm1)
+            TensorOperations.tensorcontract!(
+                Cm1, Am, ((1, 2), (3,)), false, Bm, ((2,), (1, 3)), false, ((1, 4), (2, 3)),
+                1.0, 0.0, TensorOperations.DefaultBackend(), alloc
+            )
+            @test convert(TensorMap, Cm1) ≈ convert(TensorMap, Cm1ref)
+        end
+
+        # copyA = true, copyB = false, copyC = false
+        Am2 = mk(V1 ⊗ V3 ⊗ V2)
+        Bm2 = mk(V3' ← V4 ⊗ V5)
+        @tensor Cm2ref[a b; d e] := Am2[a c b] * Bm2[c; d e]
+        Cm2 = similar(Cm2ref)
+        _check_balanced_and_exception_safe(; min_allocs = 1) do alloc
+            zerovector!(Cm2)
+            TensorOperations.tensorcontract!(
+                Cm2, Am2, ((1, 3), (2,)), false, Bm2, ((1,), (2, 3)), false, ((1, 2), (3, 4)),
+                1.0, 0.0, TensorOperations.DefaultBackend(), alloc
+            )
+            @test convert(TensorMap, Cm2) ≈ convert(TensorMap, Cm2ref)
+        end
+    end
+
+    # Fermionic twist path (forces copyA/copyB via twistmask)
+    Vf1 = SumSpace(Vect[FermionParity](0 => 1, 1 => 1), Vect[FermionParity](0 => 1))
+    Vf2 = SumSpace(Vect[FermionParity](1 => 1), Vect[FermionParity](0 => 1, 1 => 1))
+    Vf3 = SumSpace(Vect[FermionParity](0 => 1), Vect[FermionParity](1 => 1))
+    for sparse in (false, true)
+        mkf(s) = sparse ? sprand(Float64, s, 1.0) : randn(Float64, s)
+        Af = mkf(Vf1 ⊗ Vf2 ← Vf3)
+        Bf = mkf(Vf3 ⊗ Vf2' ← Vf1)
+        @tensor Cfref[x; y] := Af[x z; w] * Bf[w z; y]
+        Cf = similar(Cfref)
+        _check_balanced_and_exception_safe(; min_allocs = 1) do alloc
+            zerovector!(Cf)
+            TensorOperations.tensorcontract!(
+                Cf, Af, ((1,), (3, 2)), false, Bf, ((1, 2), (3,)), false, ((1,), (2,)),
+                1.0, 0.0, TensorOperations.DefaultBackend(), alloc
+            )
+            @test convert(TensorMap, Cf) ≈ convert(TensorMap, Cfref)
+        end
+    end
+
+    # Direct ThrowOnFirstFree on tensoralloc(BlockTensorMap, ..., Val(true)) rollback
+    buf3 = TensorOperations.BufferAllocator()
+    ta3 = ThrowOnFirstFreeAllocator(StrictTrackingAllocator(buf3, fail_on = 3), Ref(true))
+    BT = blocktensormaptype(typeof(V1), 1, 1, Matrix{Float64})
+    cp3 = TensorOperations.allocator_checkpoint!(ta3)
+    try
+        @test_throws InjectedFreeError TensorOperations.tensoralloc(BT, V1 ← V2, Val(true), ta3)
+    finally
+        TensorOperations.allocator_reset!(ta3, cp3)
+    end
+    @test ta3.inner.allocs == 2
+    @test _is_balanced(ta3.inner)
+    @test isempty(buf3)
+
+    # Direct ThrowOnFirstFree on SparseBlockTensorMap tensoralloc_add rollback
+    buf4 = TensorOperations.BufferAllocator()
+    S = sprand(Float64, V1 ⊗ V2 ← V3, 1.0)
+    ta4 = ThrowOnFirstFreeAllocator(StrictTrackingAllocator(buf4, fail_on = 3), Ref(true))
+    cp4 = TensorOperations.allocator_checkpoint!(ta4)
+    try
+        @test_throws InjectedFreeError TensorOperations.tensoralloc_add(
+            Float64, S, ((1, 2), (3,)), false, Val(true), ta4
+        )
+    finally
+        TensorOperations.allocator_reset!(ta4, cp4)
+    end
+    @test ta4.inner.allocs == 2
+    @test _is_balanced(ta4.inner)
+    @test isempty(buf4)
+end
+
 @testset "Minimal specialization: flat mul!, zero-copy adjoint, mixed, GPU, dim & compose" begin
     using Adapt
     using JLArrays

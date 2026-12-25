@@ -98,6 +98,19 @@ function allocated_blocktype(::Type{TT}, structure, istemp::Val, allocator) wher
     return typeintersect(TT′, TA)
 end
 
+function _free_block_range!(blocks::AbstractArray, hi::Int, lo::Int, allocator)
+    hi < lo && return nothing
+    try
+        TO.tensorfree!(@inbounds(blocks[hi]), allocator)
+    finally
+        _free_block_range!(blocks, hi - 1, lo, allocator)
+    end
+    return nothing
+end
+
+# Ensure partial allocations are freed even if a block allocation throws.
+# Note: in `catch`, `_free_block_range!` masks the original error only if a free throws,
+# matching Julia's nested `try/finally` semantics (where the finally error propagates).
 function TO.tensoralloc(
         ::Type{BT}, structure::TensorMapSumSpace, istemp::Val, allocator = TO.DefaultAllocator()
     ) where {BT <: AbstractBlockTensorMap}
@@ -105,7 +118,23 @@ function TO.tensoralloc(
     C = BlockTensorMap{allocated_blocktype(TT, structure, istemp, allocator)}(
         undef_blocks, structure
     )
-    map!(V -> TO.tensoralloc(TT, V, istemp, allocator), parent(C), eachspace(C))
+    if istemp === Val(true)
+        blocks = parent(C)
+        spaces = eachspace(C)
+        cart = CartesianIndices(blocks)
+        nalloc = 0
+        try
+            for i in eachindex(IndexLinear(), blocks)
+                @inbounds blocks[i] = TO.tensoralloc(TT, spaces[cart[i]], istemp, allocator)
+                nalloc = i
+            end
+        catch
+            _free_block_range!(blocks, nalloc, 1, allocator)
+            rethrow()
+        end
+    else
+        map!(V -> TO.tensoralloc(TT, V, istemp, allocator), parent(C), eachspace(C))
+    end
     return C
 end
 
@@ -126,7 +155,16 @@ function _tensoralloc(
         ttype::Type{<:SparseBlockTensorMap}, structure, keys, istemp::Val, allocator
     )
     C = TO.tensoralloc(ttype, structure, istemp, allocator)
-    foreach(I -> haskey(C, I) || (C[I] = newblock(C, I, allocator)), keys)
+    if istemp === Val(true)
+        try
+            foreach(I -> haskey(C, I) || (C[I] = newblock(C, I, allocator)), keys)
+        catch
+            TO.tensorfree!(C, allocator)
+            rethrow()
+        end
+    else
+        foreach(I -> haskey(C, I) || (C[I] = newblock(C, I, allocator)), keys)
+    end
     return C
 end
 
@@ -156,9 +194,21 @@ function _tensoralloc_add(
     if ttype <: SparseBlockTensorMap
         C = TO.tensoralloc(ttype, structure, istemp, allocator)
         p = TO.linearize(pA)
-        for I in nonzero_keys(A)
-            J = CartesianIndex(TT.getindices(I.I, p))
-            haskey(C, J) || (C[J] = newblock(C, J, allocator))
+        if istemp === Val(true)
+            try
+                for I in nonzero_keys(A)
+                    J = CartesianIndex(TT.getindices(I.I, p))
+                    haskey(C, J) || (C[J] = newblock(C, J, allocator))
+                end
+            catch
+                TO.tensorfree!(C, allocator)
+                rethrow()
+            end
+        else
+            for I in nonzero_keys(A)
+                J = CartesianIndex(TT.getindices(I.I, p))
+                haskey(C, J) || (C[J] = newblock(C, J, allocator))
+            end
         end
         return C
     else
@@ -224,57 +274,13 @@ function _block_contraction_twistmasks(A, pA, conjA, B, pB, conjB, copyA, copyB)
         (notwistA, (twists..., map(Returns(false), pB[2])...))
 end
 
-function _block_blas_contract!(
+@inline function _block_blas_contract_with_B!(
         C_orig::AbstractTensorMap, C::AbstractBlockTensorMap,
-        A::AbstractBlockTensorMap, pA::Index2Tuple, conjA::Bool,
-        B::AbstractBlockTensorMap, pB::Index2Tuple, conjB::Bool,
+        Anew::AbstractBlockTensorMap, pAnew::Index2Tuple, adjA::Bool,
+        Bnew::AbstractBlockTensorMap, pBnew::Index2Tuple, adjB::Bool,
         pAB::Index2Tuple, α::Number, β::Number,
-        backend, allocator
-    )
-    bstyle = BraidingStyle(sectortype(C))
-    bstyle isa SymmetricBraiding ||
-        throw(SectorMismatch("only tensors with symmetric braiding rules can be contracted; try `@planar` instead"))
-    TC = scalartype(C)
-
-    copyA = !(_isblascontractable(A, pA, conjA) && scalartype(A) === TC)
-    copyB = !(_isblascontractable(B, pB, conjB) && scalartype(B) === TC)
-
-    twistmaskA, twistmaskB = _block_contraction_twistmasks(A, pA, conjA, B, pB, conjB, copyA, copyB)
-    copyA |= any(twistmaskA)
-    copyB |= any(twistmaskB)
-
-    cp = TO.allocator_checkpoint!(allocator)
-
-    if copyA
-        Anew = TO.tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)
-        if any(twistmaskA)
-            TK._braid!(Anew, A, pA, conjA, allind(A), twistmaskA, One(), Zero(), backend, allocator)
-        else
-            TO.tensoradd!(Anew, A, pA, conjA, One(), Zero(), backend, allocator)
-        end
-        adjA = false
-        pAnew = (codomainind(Anew), domainind(Anew))
-    else
-        Anew = A
-        adjA = conjA
-        pAnew = pA
-    end
-
-    if copyB
-        Bnew = TO.tensoralloc_add(TC, B, pB, conjB, Val(true), allocator)
-        if any(twistmaskB)
-            TK._braid!(Bnew, B, pB, conjB, allind(B), twistmaskB, One(), Zero(), backend, allocator)
-        else
-            TO.tensoradd!(Bnew, B, pB, conjB, One(), Zero(), backend, allocator)
-        end
-        adjB = false
-        pBnew = (codomainind(Bnew), domainind(Bnew))
-    else
-        Bnew = B
-        adjB = conjB
-        pBnew = pB
-    end
-
+        backend, allocator, ::Type{TC}
+    ) where {TC}
     ipAB = TO.oindABinC(pAB, pAnew, pBnew)
     copyC = (C_orig isa AdjointTensorMap) || !TO.isblasdestination(C, ipAB)
 
@@ -284,13 +290,16 @@ function _block_blas_contract!(
         Cnew = TO.tensoralloc_contract(
             TC, Anew, pAnew, adjA, Bnew, pBnew, adjB, pAB_triv, Val(true), allocator
         )
-        _block_mul!(Cnew, Anew, adjA, Bnew, adjB, One(), Zero())
-        if C_orig isa AdjointTensorMap
-            TO.tensoradd!(C_orig, Cnew, pAB, false, α, β, backend, allocator)
-        else
-            TO.tensoradd!(C, Cnew, pAB, false, α, β, backend, allocator)
+        try
+            _block_mul!(Cnew, Anew, adjA, Bnew, adjB, One(), Zero())
+            if C_orig isa AdjointTensorMap
+                TO.tensoradd!(C_orig, Cnew, pAB, false, α, β, backend, allocator)
+            else
+                TO.tensoradd!(C, Cnew, pAB, false, α, β, backend, allocator)
+            end
+        finally
+            TO.tensorfree!(Cnew, allocator)
         end
-        TO.tensorfree!(Cnew, allocator)
     elseif C isa SparseBlockTensorMap
         if iszero(β)
             zerovector!(C)
@@ -311,10 +320,90 @@ function _block_blas_contract!(
     else
         _block_mul!(C, Anew, adjA, Bnew, adjB, α, β)
     end
+    return nothing
+end
 
-    copyA && TO.tensorfree!(Anew, allocator)
-    copyB && TO.tensorfree!(Bnew, allocator)
-    TO.allocator_reset!(allocator, cp)
+@inline function _block_blas_contract_with_A!(
+        C_orig::AbstractTensorMap, C::AbstractBlockTensorMap,
+        Anew::AbstractBlockTensorMap, pAnew::Index2Tuple, adjA::Bool,
+        B::AbstractBlockTensorMap, pB::Index2Tuple, conjB::Bool,
+        pAB::Index2Tuple, α::Number, β::Number,
+        backend, allocator,
+        copyB::Bool, twistmaskB, ::Type{TC}
+    ) where {TC}
+    if copyB
+        Bnew = TO.tensoralloc_add(TC, B, pB, conjB, Val(true), allocator)
+        try
+            if any(twistmaskB)
+                TK._braid!(Bnew, B, pB, conjB, allind(B), twistmaskB, One(), Zero(), backend, allocator)
+            else
+                TO.tensoradd!(Bnew, B, pB, conjB, One(), Zero(), backend, allocator)
+            end
+            _block_blas_contract_with_B!(
+                C_orig, C, Anew, pAnew, adjA,
+                Bnew, (codomainind(Bnew), domainind(Bnew)), false,
+                pAB, α, β, backend, allocator, TC
+            )
+        finally
+            TO.tensorfree!(Bnew, allocator)
+        end
+    else
+        _block_blas_contract_with_B!(
+            C_orig, C, Anew, pAnew, adjA,
+            B, pB, conjB,
+            pAB, α, β, backend, allocator, TC
+        )
+    end
+    return nothing
+end
+
+function _block_blas_contract!(
+        C_orig::AbstractTensorMap, C::AbstractBlockTensorMap,
+        A::AbstractBlockTensorMap, pA::Index2Tuple, conjA::Bool,
+        B::AbstractBlockTensorMap, pB::Index2Tuple, conjB::Bool,
+        pAB::Index2Tuple, α::Number, β::Number,
+        backend, allocator
+    )
+    bstyle = BraidingStyle(sectortype(C))
+    bstyle isa SymmetricBraiding ||
+        throw(SectorMismatch("only tensors with symmetric braiding rules can be contracted; try `@planar` instead"))
+    TC = scalartype(C)
+
+    copyA = !(_isblascontractable(A, pA, conjA) && scalartype(A) === TC)
+    copyB = !(_isblascontractable(B, pB, conjB) && scalartype(B) === TC)
+
+    twistmaskA, twistmaskB = _block_contraction_twistmasks(A, pA, conjA, B, pB, conjB, copyA, copyB)
+    copyA |= any(twistmaskA)
+    copyB |= any(twistmaskB)
+
+    cp = TO.allocator_checkpoint!(allocator)
+    try
+        if copyA
+            Anew = TO.tensoralloc_add(TC, A, pA, conjA, Val(true), allocator)
+            try
+                if any(twistmaskA)
+                    TK._braid!(Anew, A, pA, conjA, allind(A), twistmaskA, One(), Zero(), backend, allocator)
+                else
+                    TO.tensoradd!(Anew, A, pA, conjA, One(), Zero(), backend, allocator)
+                end
+                _block_blas_contract_with_A!(
+                    C_orig, C, Anew, (codomainind(Anew), domainind(Anew)), false,
+                    B, pB, conjB, pAB, α, β, backend, allocator,
+                    copyB, twistmaskB, TC
+                )
+            finally
+                TO.tensorfree!(Anew, allocator)
+            end
+        else
+            _block_blas_contract_with_A!(
+                C_orig, C, A, pA, conjA,
+                B, pB, conjB, pAB, α, β, backend, allocator,
+                copyB, twistmaskB, TC
+            )
+        end
+    finally
+        TO.allocator_reset!(allocator, cp)
+    end
     return C_orig
 end
 
@@ -391,11 +480,33 @@ end
 # tensorfree!
 # -----------
 function TO.tensorfree!(t::BlockTensorMap, allocator = TO.DefaultAllocator())
-    foreach(Base.Fix2(TO.tensorfree!, allocator), parent(t))
+    blocks = parent(t)
+    _free_block_range!(blocks, length(blocks), 1, allocator)
+    return nothing
+end
+function _free_sparse_values!(iter, state, allocator)
+    next = iterate(iter, state)
+    isnothing(next) && return nothing
+    v, next_state = next
+    try
+        TO.tensorfree!(v, allocator)
+    finally
+        _free_sparse_values!(iter, next_state, allocator)
+    end
     return nothing
 end
 function TO.tensorfree!(t::SparseBlockTensorMap, allocator = TO.DefaultAllocator())
-    istemp(t) && foreach(Base.Fix2(TO.tensorfree!, allocator), nonzero_values(t))
+    if istemp(t)
+        vals = nonzero_values(t)
+        first_item = iterate(vals)
+        isnothing(first_item) && return nothing
+        v, state = first_item
+        try
+            TO.tensorfree!(v, allocator)
+        finally
+            _free_sparse_values!(vals, state, allocator)
+        end
+    end
     return nothing
 end
 
