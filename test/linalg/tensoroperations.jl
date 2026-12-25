@@ -289,6 +289,36 @@ struct InjectedAllocError <: Exception
     n::Int
 end
 struct InjectedFreeError <: Exception end
+struct NumberedFreeError <: Exception
+    n::Int
+end
+
+mutable struct ThrowEveryFreeAllocator{Inner}
+    inner::Inner
+    frees::Int
+end
+TensorOperations.tensoralloc(::Type{A}, s, t::Val, a::ThrowEveryFreeAllocator) where {A <: AbstractArray} =
+    TensorOperations.tensoralloc(A, s, t, a.inner)
+function TensorOperations.tensorfree!(buf::AbstractArray, a::ThrowEveryFreeAllocator)
+    a.frees += 1
+    TensorOperations.tensorfree!(buf, a.inner)
+    throw(NumberedFreeError(a.frees))
+end
+
+mutable struct CountingAllocator
+    allocs::Int
+    frees::Int
+end
+function TensorOperations.tensoralloc(
+        ::Type{A}, structure, istemp::Val{true}, alloc::CountingAllocator
+    ) where {A <: AbstractArray}
+    alloc.allocs += 1
+    return TensorOperations.tensoralloc(A, structure, istemp, TensorOperations.DefaultAllocator())
+end
+function TensorOperations.tensorfree!(::AbstractArray, alloc::CountingAllocator)
+    alloc.frees += 1
+    return nothing
+end
 
 mutable struct StrictTrackingAllocator{Inner}
     inner::Inner
@@ -555,6 +585,60 @@ end
     @test ta4.inner.allocs == 2
     @test _is_balanced(ta4.inner)
     @test isempty(buf4)
+
+    # Multiple throwing frees still free all remaining blocks and rethrow the first error
+    tef_dense = ThrowEveryFreeAllocator(TensorOperations.DefaultAllocator(), 0)
+    T_multi = TensorOperations.tensoralloc(BT, V1 ← V2, Val(true), tef_dense)
+    nblocks_dense = length(parent(T_multi))
+    @test nblocks_dense >= 3
+    err_dense = try
+        TensorOperations.tensorfree!(T_multi, tef_dense)
+        nothing
+    catch e
+        e
+    end
+    @test err_dense == NumberedFreeError(1)
+    @test tef_dense.frees == nblocks_dense
+
+    tef_sparse = ThrowEveryFreeAllocator(TensorOperations.DefaultAllocator(), 0)
+    S_multi = TensorOperations.tensoralloc_add(Float64, S, ((1, 2), (3,)), false, Val(true), tef_sparse)
+    nblocks_sparse = BlockTensorKit.nonzero_length(S_multi)
+    @test nblocks_sparse >= 3
+    err_sparse = try
+        TensorOperations.tensorfree!(S_multi, tef_sparse)
+        nothing
+    catch e
+        e
+    end
+    @test err_sparse == NumberedFreeError(1)
+    @test tef_sparse.frees == nblocks_sparse
+
+    # Large temporary (>50k blocks): iterative free avoids StackOverflowError
+    V16 = SumSpace(ntuple(_ -> ℂ^1, 16)...)
+    Wbig = V16 ⊗ V16 ← V16 ⊗ V16
+    BTbig = blocktensormaptype(typeof(V16), 2, 2, Vector{Float64})
+    Tbig_def = TensorOperations.tensoralloc(BTbig, Wbig, Val(true), TensorOperations.DefaultAllocator())
+    @test length(parent(Tbig_def)) == 65_536
+    @test TensorOperations.tensorfree!(Tbig_def, TensorOperations.DefaultAllocator()) === nothing
+
+    counter = CountingAllocator(0, 0)
+    Tbig_cnt = TensorOperations.tensoralloc(BTbig, Wbig, Val(true), counter)
+    @test counter.allocs == 65_536
+    @test TensorOperations.tensorfree!(Tbig_cnt, counter) === nothing
+    @test counter.frees == 65_536
+
+    # Also test sparse >50k-block free via iterative _free_blocks!
+    Sbig_cnt = CountingAllocator(0, 0)
+    Sbig = TensorOperations.tensoralloc(
+        sparseblocktensormaptype(typeof(V16), 2, 2, Vector{Float64}), Wbig, Val(true), Sbig_cnt
+    )
+    for I in CartesianIndices(Sbig)
+        Sbig[I] = BlockTensorKit.newblock(Sbig, I, Sbig_cnt)
+    end
+    @test BlockTensorKit.nonzero_length(Sbig) == 65_536
+    @test Sbig_cnt.allocs == 65_536
+    @test TensorOperations.tensorfree!(Sbig, Sbig_cnt) === nothing
+    @test Sbig_cnt.frees == 65_536
 end
 
 @testset "Minimal specialization: flat mul!, zero-copy adjoint, mixed, GPU, dim & compose" begin

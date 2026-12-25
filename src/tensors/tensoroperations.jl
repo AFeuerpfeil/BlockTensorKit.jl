@@ -100,17 +100,34 @@ end
 
 function _free_block_range!(blocks::AbstractArray, hi::Int, lo::Int, allocator)
     hi < lo && return nothing
-    try
-        TO.tensorfree!(@inbounds(blocks[hi]), allocator)
-    finally
-        _free_block_range!(blocks, hi - 1, lo, allocator)
+    first_err = nothing
+    for i in hi:-1:lo
+        try
+            TO.tensorfree!(@inbounds(blocks[i]), allocator)
+        catch e
+            first_err === nothing && (first_err = e)
+        end
     end
+    first_err === nothing || throw(first_err)
     return nothing
 end
 
-# Ensure partial allocations are freed even if a block allocation throws.
-# Note: in `catch`, `_free_block_range!` masks the original error only if a free throws,
-# matching Julia's nested `try/finally` semantics (where the finally error propagates).
+function _free_blocks!(itr, allocator)
+    first_err = nothing
+    for b in itr
+        try
+            TO.tensorfree!(b, allocator)
+        catch e
+            first_err === nothing && (first_err = e)
+        end
+    end
+    first_err === nothing || throw(first_err)
+    return nothing
+end
+
+# Free already-allocated blocks if a subsequent block allocation throws.
+# `_free_block_range!` frees iteratively so large tensors cannot overflow the stack,
+# and only overrides the original allocation error if a `tensorfree!` call itself throws.
 function TO.tensoralloc(
         ::Type{BT}, structure::TensorMapSumSpace, istemp::Val, allocator = TO.DefaultAllocator()
     ) where {BT <: AbstractBlockTensorMap}
@@ -484,29 +501,20 @@ function TO.tensorfree!(t::BlockTensorMap, allocator = TO.DefaultAllocator())
     _free_block_range!(blocks, length(blocks), 1, allocator)
     return nothing
 end
-function _free_sparse_values!(iter, state, allocator)
-    next = iterate(iter, state)
-    isnothing(next) && return nothing
-    v, next_state = next
-    try
-        TO.tensorfree!(v, allocator)
-    finally
-        _free_sparse_values!(iter, next_state, allocator)
-    end
+function TO.tensorfree!(t::SparseBlockTensorMap, allocator = TO.DefaultAllocator())
+    istemp(t) && _free_blocks!(nonzero_values(t), allocator)
     return nothing
 end
-function TO.tensorfree!(t::SparseBlockTensorMap, allocator = TO.DefaultAllocator())
-    if istemp(t)
-        vals = nonzero_values(t)
-        first_item = iterate(vals)
-        isnothing(first_item) && return nothing
-        v, state = first_item
-        try
-            TO.tensorfree!(v, allocator)
-        finally
-            _free_sparse_values!(vals, state, allocator)
-        end
-    end
+const _HostArrayTM = Union{
+    TensorMap{<:Any, <:Any, <:Any, <:Any, <:Array},
+    AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, <:TensorMap{<:Any, <:Any, <:Any, <:Any, <:Array}},
+}
+# Host `Array`-backed blocks need no explicit free under `DefaultAllocator`;
+# GPU/device blocks still go through the iterative loop above.
+function TO.tensorfree!(::BlockTensorMap{<:_HostArrayTM}, ::TO.DefaultAllocator)
+    return nothing
+end
+function TO.tensorfree!(::SparseBlockTensorMap{<:_HostArrayTM}, ::TO.DefaultAllocator)
     return nothing
 end
 
