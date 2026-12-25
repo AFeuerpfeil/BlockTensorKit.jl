@@ -110,9 +110,21 @@ end
     (c.bs[1] == 0 || c.bs[2] == 0 || a.bs[1] == 0 || a.bs[2] == 0 || b.bs[1] == 0 || b.bs[2] == 0) &&
         return nothing
     MC = reshape(c.data, c.bs)
-    MA = reshape(a.data, a.bs)
-    MB = reshape(b.data, b.bs)
-    _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, one(TC))
+    try
+        MA = reshape(a.data, a.bs)
+        try
+            MB = reshape(b.data, b.bs)
+            try
+                _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, one(TC))
+            finally
+                TK._release_blockview!(MB)
+            end
+        finally
+            TK._release_blockview!(MA)
+        end
+    finally
+        TK._release_blockview!(MC)
+    end
     return nothing
 end
 
@@ -149,10 +161,22 @@ function _sector_gemm!(
             (cA, (szA, rA)), stateA = nextA
             (cB, (szB, rB)), stateB = nextB
             if cA == cC && cB == cC
-                MC = reshape(view(c.data, rC), szC)
-                MA = reshape(view(a.data, rA), szA)
-                MB = reshape(view(b.data, rB), szB)
-                _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, β)
+                MC = TK._make_block_mat(c.data, rC, szC)
+                try
+                    MA = TK._make_block_mat(a.data, rA, szA)
+                    try
+                        MB = TK._make_block_mat(b.data, rB, szB)
+                        try
+                            _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, β)
+                        finally
+                            TK._release_blockview!(MB)
+                        end
+                    finally
+                        TK._release_blockview!(MA)
+                    end
+                finally
+                    TK._release_blockview!(MC)
+                end
                 nextA = iterate(pA, stateA)
                 nextB = iterate(pB, stateB)
                 nextC = iterate(pC, stateC)
@@ -613,28 +637,33 @@ function LinearAlgebra.isposdef!(t::AbstractBlockTensorMap)
     domain(t) == codomain(t) ||
         throw(SpaceMismatch("`isposdef` requires domain and codomain to be the same"))
     InnerProductStyle(spacetype(t)) === EuclideanInnerProduct() || return false
-    for (c, b) in TK.blocks(t)
-        isposdef!(b) || return false
+    for c in blocksectors(t)
+        b = TK._blockview(t, c)
+        try
+            isposdef!(b) || return false
+        finally
+            TK._blockview_releasable(t) && TK._release_blockview!(b)
+        end
     end
     return true
 end
 
 function LinearAlgebra.lmul!(D::DiagonalTensorMap, t::AbstractBlockTensorMap)
     domain(D) == codomain(t) || throw(SpaceMismatch())
-    TensorKit.foreachblock(t, D) do c, (tblock, Dblock)
+    TK._foreachblock(t, D) do _, (tblock, Dblock)
         tblock′ = lmul!(Dblock, copy_dense!(similar_dense(tblock), tblock))
         tblock === tblock′ || copy_blocks!(tblock, tblock′)
-        return tblock
+        return nothing
     end
     return t
 end
 
 function LinearAlgebra.rmul!(t::AbstractBlockTensorMap, D::DiagonalTensorMap)
     codomain(D) == domain(t) || throw(SpaceMismatch())
-    TensorKit.foreachblock(t, D) do c, (tblock, Dblock)
+    TK._foreachblock(t, D) do _, (tblock, Dblock)
         tblock′ = rmul!(copy_dense!(similar_dense(tblock), tblock), Dblock)
         tblock === tblock′ || copy_blocks!(tblock, tblock′)
-        return tblock
+        return nothing
     end
     return t
 end

@@ -12,7 +12,17 @@ function copy_dense!(Adense, A::AbstractBlockMatrix)
     for bj in blockaxes(A, 2), bi in blockaxes(A, 1)
         a = view(A, bi, bj)
         isempty(a) && continue
-        copy!(view(Adense, rowaxis[bi], colaxis[bj]), a)
+        v = view(Adense, rowaxis[bi], colaxis[bj])
+        try
+            copy!(v, a)
+        finally
+            if v isa SubArray
+                p = parent(v)
+                p !== Adense && TK._release_blockview!(p)
+            elseif v !== Adense
+                TK._release_blockview!(v)
+            end
+        end
     end
     return Adense
 end
@@ -23,7 +33,17 @@ function copy_blocks!(A::BlockMatrix, Adense)
     for bj in blockaxes(A, 2), bi in blockaxes(A, 1)
         a = view(A, bi, bj)
         isempty(a) && continue
-        copy!(a, view(Adense, rowaxis[bi], colaxis[bj]))
+        v = view(Adense, rowaxis[bi], colaxis[bj])
+        try
+            copy!(a, v)
+        finally
+            if v isa SubArray
+                p = parent(v)
+                p !== Adense && TK._release_blockview!(p)
+            elseif v !== Adense
+                TK._release_blockview!(v)
+            end
+        end
     end
     return A
 end
@@ -44,7 +64,17 @@ function MAK.one!(A::BlockMatrix)
         MAK.zero!(a)
         isempty(a) && continue
         k = first(rowaxis[bi]) - first(colaxis[bj])
-        view(a, MAK.diagind(a, k)) .= one(eltype(a))
+        v = view(a, MAK.diagind(a, k))
+        try
+            v .= one(eltype(a))
+        finally
+            if v isa SubArray
+                p = parent(v)
+                p !== a && TK._release_blockview!(p)
+            elseif v !== a
+                TK._release_blockview!(v)
+            end
+        end
     end
     return A
 end

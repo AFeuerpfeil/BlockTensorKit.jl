@@ -553,3 +553,67 @@ end
     BlockTensorKit.copy_blocks!(block(tg, c), JLArray(d .* 3))
     @test adapt(Vector{Float64}, tg) ≈ t
 end
+
+struct _TestNonReleasableTM{T, S <: IndexSpace, I <: Sector, M <: AbstractMatrix{T}} <: AbstractTensorMap{T, S, 1, 1}
+    V::TensorMapSpace{S, 1, 1}
+    blks::TensorKit.SectorDict{I, M}
+end
+TensorKit.space(t::_TestNonReleasableTM) = t.V
+TensorKit.block(t::_TestNonReleasableTM, c::Sector) = t.blks[c]
+TensorKit.blocksectors(t::_TestNonReleasableTM) = keys(t.blks)
+TensorKit.storagetype(::Type{_TestNonReleasableTM{T, S, I, M}}) where {T, S, I, M} = Vector{T}
+
+@testset "Internal blockview protocol" begin
+    Vu = SumSpace(U1Space(0 => 3, 1 => 2), U1Space(0 => 2, 1 => 1))
+    td = randn(ComplexF64, Vu ← Vu)
+    ts = spzeros(ComplexF64, Vu ← Vu)
+    ts[1, 1] = randn(ComplexF64, eachspace(ts)[1, 1])
+
+    @test TensorKit._blockview_releasable(td)
+    @test TensorKit._blockview_releasable(td')
+    @test TensorKit._blockview_releasable(ts)
+    @test TensorKit._blockview_releasable(ts')
+
+    for t in (td, ts, adapt(JLVector{ComplexF64}, td), adapt(JLVector{ComplexF64}, ts))
+        @test TensorKit._blockview_releasable(t)
+        seen = Sector[]
+        TensorKit._foreachblock(t) do c, (b,)
+            push!(seen, c)
+            @test Array.(b.blocks) == Array.(block(t, c).blocks)
+            return nothing
+        end
+        @test Set(seen) == Set(blocksectors(t))
+    end
+
+    # Non-releasable custom inner AbstractTensorMap stays non-releasable
+    Vc = U1Space(0 => 2, 1 => 2)
+    b0 = randn(ComplexF64, 2, 2)
+    b1 = randn(ComplexF64, 2, 2)
+    w = _TestNonReleasableTM(Vc ← Vc, TensorKit.SectorDict(U1Irrep(0) => b0, U1Irrep(1) => b1))
+    Vs = SumSpace(Vc)
+    bt_nr = BlockTensorMap(fill(w, 1, 1), Vs ← Vs)
+    @test !TensorKit._blockview_releasable(bt_nr)
+    TensorKit._foreachblock(bt_nr) do c, (blk,)
+        @test blk.blocks[1, 1] === (c == U1Irrep(0) ? b0 : b1)
+        return nothing
+    end
+
+    # Mismatched sector supports in truncate_domain! / truncate_codomain!
+    Vcod = SumSpace(U1Space(0 => 3, 1 => 2), U1Space(0 => 2, 1 => 1))
+    Vdom = SumSpace(U1Space(0 => 2), U1Space(0 => 1))
+    A = randn(ComplexF64, Vcod ← Vdom)
+    N = left_null(A; alg = :svd, trunc = notrunc())
+    @test isisometric(N)
+    @test norm(N' * A) ≈ 0 atol = 100 * eps(norm(A))
+
+    B = randn(ComplexF64, Vdom ← Vcod)
+    Nᴴ = right_null(B; alg = :svd, trunc = notrunc())
+    @test isisometric(Nᴴ; side = :right)
+    @test norm(B * Nᴴ') ≈ 0 atol = 100 * eps(norm(B))
+
+    # isposdef! blockview loop (both true and early-return false paths; BlockArrays._block_chol! supports Real)
+    td_real = randn(Float64, Vu ← Vu)
+    Hpd = td_real' * td_real + one(td_real)
+    @test isposdef!(copy(Hpd))
+    @test !isposdef!(copy(-one(td_real)))
+end

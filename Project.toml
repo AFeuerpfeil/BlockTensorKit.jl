@@ -23,6 +23,9 @@ GPUArrays = "0c68f7d7-f131-5f86-a1c3-88cf8149b2d7"
 BlockTensorKitAdaptExt = "Adapt"
 BlockTensorKitGPUArraysExt = "GPUArrays"
 
+[sources]
+TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "d4f6bd24c39ad51e7184bba9b5559bb8b94536e6"}
+
 [compat]
 Adapt = "4"
 Aqua = "0.8"

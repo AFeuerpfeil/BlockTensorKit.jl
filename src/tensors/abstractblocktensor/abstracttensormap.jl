@@ -130,6 +130,74 @@ end
 zeroblock(::Type{<:AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, TT}}, d₁::Int, d₂::Int) where {TT} =
     zeroblock(TT, d₂, d₁)'
 
+_zeroblockview(::Type{TT}, d₁::Int, d₂::Int) where {TT <: AbstractTensorMap} =
+    zeroblock(TT, d₁, d₂)
+function _zeroblockview(::Type{TT}, d₁::Int, d₂::Int) where {TT <: TensorMap}
+    data = zerovector!(similar(storagetype(TT), d₁ * d₂))
+    try
+        return TK._make_block_mat(data, 1:(d₁ * d₂), (d₁, d₂))::TK.blocktype(TT)
+    finally
+        TK._release_blockview!(data)
+    end
+end
+_zeroblockview(::Type{<:AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, TT}}, d₁::Int, d₂::Int) where {TT} =
+    _zeroblockview(TT, d₂, d₁)'
+
+@inline _blockview_releasable_eltype(::Type) = false
+@inline _blockview_releasable_eltype(::Type{<:TensorMap}) = true
+@inline _blockview_releasable_eltype(::Type{<:DiagonalTensorMap}) = true
+@inline _blockview_releasable_eltype(::Type{<:TK.SectorVector}) = true
+@inline _blockview_releasable_eltype(
+    ::Type{<:AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, TT}}
+) where {TT} = _blockview_releasable_eltype(TT)
+@inline _blockview_releasable_eltype(::Type{T}) where {T <: AbstractBlockTensorMap} =
+    isconcretetype(T) ? _blockview_releasable_eltype(eltype(T)) : false
+
+@inline function TK._blockview_releasable(t::AbstractBlockTensorMap)
+    _blockview_releasable_eltype(eltype(t)) && return true
+    return all(TK._blockview_releasable, nonzero_values(t))
+end
+
+function TK._release_blockview!(b::BlockMatrix)
+    for blk in b.blocks
+        TK._release_blockview!(blk)
+    end
+    return nothing
+end
+
+function TK._blockview(t::AbstractBlockTensorMap, c::Sector)
+    sectortype(t) == typeof(c) || throw(SectorMismatch())
+    rowdims = _blockdims(codomain(t), c)
+    coldims = _blockdims(domain(t), c)
+    entries = parent(t)
+    allblocks = Matrix{_blockeltype(typeof(t))}(undef, length(rowdims), length(coldims))
+    inds = eachindex(IndexCartesian(), t)
+    cart_blocks = CartesianIndices(allblocks)
+    nfilled = 0
+    try
+        for (k, I) in enumerate(inds)
+            allblocks[k] = if !issparse(t) || haskey(entries, I)
+                TK._blockview(entries[I], c)
+            else
+                i, j = Tuple(cart_blocks[k])
+                _zeroblockview(eltype(t), rowdims[i], coldims[j])
+            end
+            nfilled = k
+        end
+    catch
+        for k in nfilled:-1:1
+            I = inds[k]
+            if !issparse(t) || haskey(entries, I)
+                TK._blockview_releasable(entries[I]) && TK._release_blockview!(allblocks[k])
+            else
+                TK._release_blockview!(allblocks[k])
+            end
+        end
+        rethrow()
+    end
+    return mortar(allblocks, rowdims, coldims)
+end
+
 # TODO: this might get fixed once new tensormap is implemented
 TensorKit.blocksectors(t::AbstractBlockTensorMap) = blocksectors(space(t))
 TensorKit.hasblock(t::AbstractBlockTensorMap, c::Sector) = c in blocksectors(t)
