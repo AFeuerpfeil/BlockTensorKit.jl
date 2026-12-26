@@ -24,7 +24,7 @@ BlockTensorKitAdaptExt = "Adapt"
 BlockTensorKitGPUArraysExt = "GPUArrays"
 
 [sources]
-TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "730f3cefef7cf97010f1857497a5b504f3889081"}
+TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "896eebab48ad14acd0b268580ab3a903128e1748"}
 
 [compat]
 Adapt = "4"
