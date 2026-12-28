@@ -59,17 +59,11 @@ function VI.add!(ty::AbstractBlockTensorMap, tx::AbstractBlockTensorMap, α::Num
     return ty
 end
 
-# scalar normalization to prevent specialization explosion on One/Zero/Bool/Int/Float
-# without narrowing wider scalar types (e.g. Float64 on Float32/Int tensors)
-@inline _norm_alpha(::Type{T}, ::One) where {T <: Number} = one(T)
-@inline _norm_alpha(::Type{T}, ::Zero) where {T <: Number} = zero(T)
-@inline _norm_alpha(::Type{T}, α::Number) where {T <: Number} =
-    promote_type(T, typeof(α)) === T ? convert(T, α) : α
-
-@inline _norm_beta(::Type{T}, ::Zero) where {T <: Number} = Zero()
-@inline _norm_beta(::Type{T}, ::One) where {T <: Number} = one(T)
-@inline _norm_beta(::Type{T}, β::Number) where {T <: Number} =
-    promote_type(T, typeof(β)) === T ? convert(T, β) : β
+# scalar normalization to prevent specialization explosion on Bool/Int/Float
+# while preserving `One()`/`Zero()` fast paths and wider scalar precision
+# (e.g. Float64 on Float32/Int tensors)
+@inline _norm_alpha(::Type{T}, α::Number) where {T <: Number} = _tk_normalize_scalar(T, α)
+@inline _norm_beta(::Type{T}, β::Number) where {T <: Number} = _tk_normalize_scalar(T, β)
 
 # blockwise updates
 # -----------------

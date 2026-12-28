@@ -1024,4 +1024,100 @@ end
             end
         end
     end
+
+    @testset "A12 fallback _tk_dense_block_mul_fallback! & B9 fast paths" begin
+        # B9c: _norm_alpha / _norm_beta preserve One() and Zero() and wider scalars
+        @test BlockTensorKit._norm_alpha(Float64, One()) === One()
+        @test BlockTensorKit._norm_alpha(Float64, Zero()) === Zero()
+        @test BlockTensorKit._norm_beta(Float64, One()) === One()
+        @test BlockTensorKit._norm_beta(Float64, Zero()) === Zero()
+        @test BlockTensorKit._norm_alpha(Float32, 2.0) === 2.0
+        @test BlockTensorKit._norm_alpha(Float64, 2) === 2.0
+        @test BlockTensorKit._norm_alpha(ComplexF64, 2.0) === 2.0 + 0.0im
+
+        # A12: _tk_dense_block_mul_fallback! matches TensorMap mul! including unmatched sectors & β=0 NaN
+        Vc = U1Space(-1 => 2, 0 => 3, 2 => 1)
+        Vm = U1Space(0 => 2, 1 => 2)
+        Vd = U1Space(-1 => 1, 0 => 2, 2 => 2)
+        tA = randn(ComplexF64, Vc ← Vm)
+        tB = randn(ComplexF64, Vm ← Vd)
+        tAa = randn(ComplexF64, Vm ← Vc)
+        tBa = randn(ComplexF64, Vd ← Vm)
+        α = 1.5 - 0.25im
+        for (adjA, srcA, refA) in ((false, tA, tA), (true, tAa, tAa')),
+                (adjB, srcB, refB) in ((false, tB, tB), (true, tBa, tBa')),
+                β in (0.0 + 0.0im, 1.0 + 0.0im, 0.5 - 0.2im)
+            tC = randn(ComplexF64, Vc ← Vd)
+            tCref = copy(tC)
+            if iszero(β)
+                fill!(tC.data, NaN + NaN * im)
+                zerovector!(tCref)
+                mul!(tCref, refA, refB, α, One())
+            else
+                mul!(tCref, refA, refB, α, β)
+            end
+            BlockTensorKit._tk_dense_block_mul_fallback!(
+                tC.data, TensorKit.blockstructure(space(tC)),
+                srcA.data, TensorKit.blockstructure(space(srcA)), adjA,
+                srcB.data, TensorKit.blockstructure(space(srcB)), adjB,
+                α, β,
+            )
+            @test tC ≈ tCref
+        end
+
+        # B9a: 1x1 dense BlockTensorMap mul! fast path (Trivial, U1, rank-3, adjoints)
+        for V in (SumSpace(ℂ^4), SumSpace(U1Space(-1 => 2, 0 => 3, 1 => 1)))
+            A1 = randn(ComplexF64, V ← V)
+            B1 = randn(ComplexF64, V ← V)
+            C1 = randn(ComplexF64, V ← V)
+            C1r = convert(TensorMap, C1)
+            for (oA, rA) in ((A1, convert(TensorMap, A1)), (A1', convert(TensorMap, A1)')),
+                    (oB, rB) in ((B1, convert(TensorMap, B1)), (B1', convert(TensorMap, B1)'))
+                mul!(C1, oA, oB, One(), Zero())
+                mul!(C1r, rA, rB, One(), Zero())
+                @test convert(TensorMap, C1) ≈ C1r
+                mul!(C1, oA, oB, 0.7 - 0.3im, One())
+                mul!(C1r, rA, rB, 0.7 - 0.3im, One())
+                @test convert(TensorMap, C1) ≈ C1r
+            end
+            # Rank-3 1-block tensor (shape (1,1,1))
+            A3 = randn(ComplexF64, V ⊗ V ← V)
+            C3 = randn(ComplexF64, V ⊗ V ← V)
+            C3r = convert(TensorMap, C3)
+            mul!(C3, A3, B1, One(), Zero())
+            mul!(C3r, convert(TensorMap, A3), convert(TensorMap, B1), One(), Zero())
+            @test convert(TensorMap, C3) ≈ C3r
+        end
+
+        # B9b: sparse tensorcontract! without duplicated contract_keys pre-pass (incl. istemp=true)
+        Vs = SumSpace(U1Space(0 => 2, 1 => 1), U1Space(0 => 1, 1 => 2), U1Space(-1 => 1, 0 => 1))
+        As = sprand(ComplexF64, Vs ← Vs, 0.5)
+        Bs = sprand(ComplexF64, Vs ← Vs, 0.5)
+        Ad, Bd = convert(TensorMap, As), convert(TensorMap, Bs)
+        for β in (Zero(), One(), 0.5)
+            Cs = iszero(β) ? spzeros(ComplexF64, Vs ← Vs) : sprand(ComplexF64, Vs ← Vs, 0.5)
+            Cref = convert(TensorMap, Cs)
+            TensorOperations.tensorcontract!(
+                Cs, As, ((1,), (2,)), false, Bs, ((1,), (2,)), false, ((1,), (2,)),
+                One(), β, TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator(),
+            )
+            TensorOperations.tensorcontract!(
+                Cref, Ad, ((1,), (2,)), false, Bd, ((1,), (2,)), false, ((1,), (2,)),
+                One(), β, TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator(),
+            )
+            @test convert(TensorMap, Cs) ≈ Cref
+        end
+        # Temporary SparseBlockTensorMap destination (empty, istemp=true) with allocator forwarding
+        alloc = TensorOperations.DefaultAllocator()
+        Ctmp = TensorOperations.tensoralloc(typeof(As), space(As), Val(true), alloc)
+        try
+            TensorOperations.tensorcontract!(
+                Ctmp, As, ((1,), (2,)), false, Bs, ((1,), (2,)), false, ((1,), (2,)),
+                One(), Zero(), TensorOperations.DefaultBackend(), alloc,
+            )
+            @test convert(TensorMap, Ctmp) ≈ Ad * Bd
+        finally
+            TensorOperations.tensorfree!(Ctmp, alloc)
+        end
+    end
 end

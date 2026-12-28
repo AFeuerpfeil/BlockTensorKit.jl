@@ -317,25 +317,8 @@ end
         finally
             TO.tensorfree!(Cnew, allocator)
         end
-    elseif C isa SparseBlockTensorMap
-        if iszero(β)
-            zerovector!(C)
-            if !iszero(α)
-                for I in contract_keys(Anew, pAnew, Bnew, pBnew, pAB)
-                    haskey(C, I) || (C[I] = zerovector!(newblock(C, I, allocator)))
-                end
-            end
-            _block_mul!(C, Anew, adjA, Bnew, adjB, α, One())
-        else
-            if !iszero(α)
-                for I in contract_keys(Anew, pAnew, Bnew, pBnew, pAB)
-                    haskey(C, I) || (C[I] = zerovector!(newblock(C, I, allocator)))
-                end
-            end
-            _block_mul!(C, Anew, adjA, Bnew, adjB, α, β)
-        end
     else
-        _block_mul!(C, Anew, adjA, Bnew, adjB, α, β)
+        _block_mul!(C, Anew, adjA, Bnew, adjB, α, β, allocator)
     end
     return nothing
 end
