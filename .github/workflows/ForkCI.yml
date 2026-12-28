@@ -1,0 +1,52 @@
+name: Fork CI
+
+on:
+  push:
+    branches:
+      - 'main'
+    paths-ignore:
+      - 'docs/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  registry-tensorkit-tests:
+    name: "Registry TensorKit Tests (Julia ${{ matrix.version }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['1.10', '1.12', '1.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.version }}
+          arch: x64
+      - uses: julia-actions/cache@v2
+      - name: Run BlockTensorKit test suite against registry TensorKit
+        run: |
+          ENV_DIR="$(mktemp -d)"
+          trap 'rm -rf "$ENV_DIR"' EXIT
+          julia --startup-file=no -e '
+            using Pkg, TOML
+            env = ARGS[1]
+            proj = TOML.parsefile("test/Project.toml")
+            delete!(proj, "sources")
+            open(joinpath(env, "Project.toml"), "w") do io
+              TOML.print(io, proj)
+            end
+            Pkg.activate(env)
+            Pkg.develop(PackageSpec(path = pwd()))
+            Pkg.instantiate()
+            Pkg.status(["BlockTensorKit", "TensorKit"])
+          ' "$ENV_DIR"
+          julia --startup-file=no --project="$ENV_DIR" -e '
+            using TensorKit
+            @assert !isdefined(TensorKit, :_dense_block_mul!) "Expected registry TensorKit without fork internals"
+          '
+          julia --startup-file=no --project="$ENV_DIR" test/runtests.jl

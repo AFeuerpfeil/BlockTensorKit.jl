@@ -46,6 +46,7 @@ struct _FlatBlock{A, BS}
     adj::Bool
 end
 
+# Untyped to avoid Julia 1.13+ MethodTable backedge explosion on abstract/Union types.
 @inline function _flat_bs(t)
     if sectortype(t) === Trivial
         return (dim(codomain(t)), dim(domain(t)))
@@ -63,6 +64,8 @@ end
     return _FlatBlock(p.data, _flat_bs(p), !adj)
 end
 
+# Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion when callers infer `α::Any`
+# or 3-arg Unions of BlockTensorMap / SparseBlockTensorMap / JordanMPOTensor.
 @inline function _can_flat_mul(C, A, B, α)::Bool
     TC = scalartype(C)
     return TC <: LinearAlgebra.BlasFloat &&
@@ -111,6 +114,7 @@ end
     )
 end
 
+# Untyped to avoid Julia 1.13+ MethodTable backedge explosion on abstract/Union tensor types.
 @inline function _mat_dims(t)
     sz = size(t)
     m = prod(TT.getindices(sz, codomainind(t)); init = 1)
@@ -118,6 +122,7 @@ end
     return m, n
 end
 
+# Untyped to avoid Julia 1.13+ MethodTable backedge explosion on abstract/Union tensor types.
 function _pack_flat_dense(t, adj = false)
     m, n = _mat_dims(t)
     src = reshape(parent(t), (m, n))
@@ -138,6 +143,7 @@ function _pack_flat_dense(t, adj = false)
     end
 end
 
+# Untyped to avoid Julia 1.13+ MethodTable backedge explosion on abstract/Union tensor types.
 function _pack_flat_entries(t, contract_codomain, adj)
     sz = size(t)
     lin_cod = LinearIndices(TT.getindices(sz, codomainind(t)))
@@ -156,6 +162,7 @@ function _pack_flat_entries(t, contract_codomain, adj)
     return entries
 end
 
+# Untyped to avoid Julia 1.13+ MethodTable backedge explosion when callers infer abstract `_FlatBlock`/`α`.
 @noinline function _flat_dense_mul!(flatC, flatA, flatB, α)
     mC, nC = size(flatC)
     K = size(flatA, 2)
@@ -168,6 +175,7 @@ end
     return nothing
 end
 
+# Untyped to avoid Julia 1.13+ MethodTable backedge explosion when callers infer abstract `_FlatBlock`/`α`.
 @noinline function _flat_sparse_to_dense_mul!(flatC, entriesA, entriesB, α)
     sort!(entriesA; by = first)
     sort!(entriesB; by = first)
@@ -203,6 +211,7 @@ end
     return nothing
 end
 
+# Untyped to avoid Julia 1.13+ MethodTable backedge explosion when callers infer abstract `_FlatBlock`.
 @noinline function _flat_sparse_output_lins(entriesA, entriesB, mC)
     sort!(entriesA; by = first)
     sort!(entriesB; by = first)
@@ -240,6 +249,7 @@ end
     return lins
 end
 
+# Untyped to avoid Julia 1.13+ MethodTable backedge explosion when callers infer abstract `_FlatBlock`/`α`.
 @noinline function _flat_sparse_to_sparse_mul!(flatC, entriesA, entriesB, mC, α)
     nA, nB = length(entriesA), length(entriesB)
     iA = iB = 1
@@ -274,6 +284,8 @@ end
     return nothing
 end
 
+# Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion when callers infer `α::Any`
+# or 3-arg Unions of BlockTensorMap / SparseBlockTensorMap / JordanMPOTensor.
 function _flat_block_mul!(C, A, adjA, B, adjB, α_raw, allocator = nothing)
     (nonzero_length(A) == 0 || nonzero_length(B) == 0 || length(C) == 0) && return C
     TC = scalartype(C)
@@ -339,7 +351,8 @@ struct _SelectKey{P}
 end
 @inline (f::_SelectKey)(I::CartesianIndex) = CartesianIndex(TT.getindices(I.I, f.inds))
 
-# Generic fallback for `BraidingTensor` / non-`BlasFloat` / mixed scalars / abstract eltypes
+# Generic fallback for `BraidingTensor` / non-`BlasFloat` / mixed scalars / abstract eltypes.
+# Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion when callers infer `α::Any` or Unions.
 @noinline function _generic_block_mul!(C, A, adjA, B, adjB, α, allocator = nothing)
     (nonzero_length(A) == 0 || nonzero_length(B) == 0) && return C
     codA = adjA ? domainind(A) : codomainind(A)
@@ -419,6 +432,7 @@ function LinearAlgebra.mul!(
     return _block_mul!(C, A, false, B, false, α, β)
 end
 
+# Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion when callers infer `α::Any` or Unions.
 @noinline function increasemulindex!(C, A, B, α, β, I, allocator = nothing)
     return if haskey(C, I)
         C[I] = _mul!!(C[I], A, B, α, β)

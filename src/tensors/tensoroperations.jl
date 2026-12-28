@@ -33,6 +33,7 @@ function TO.tensoradd_structure(A::AdjointBlockTensorMap, pA::Index2Tuple, conjA
     return TO.tensoradd_structure(parent(A), adjointtensorindices(A, pA), !conjA)
 end
 
+# Fallback method kept untyped to avoid Julia 1.13+ MethodTable backedge explosion.
 @inline _unwrap_conj(t, p, c) = (t, p, c)
 @inline function _unwrap_conj(t::AdjointTensorMap, p::Index2Tuple, c::Bool)
     return (parent(t), adjointtensorindices(t, p), !c)
@@ -268,6 +269,7 @@ end
 
 # Native block tensor contraction keeping `conjA::Bool, conjB::Bool` as runtime flags
 # rather than constructing `BlockTensorMap{AdjointTensorMap}` types.
+# Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion on Union tensor types.
 @inline function _isblascontractable(A, pA, conjA)
     scalartype(A) <: LinearAlgebra.BlasFloat || return false
     return conjA ? (pA[1] === domainind(A) && pA[2] === codomainind(A)) :
@@ -291,6 +293,7 @@ function _block_contraction_twistmasks(A, pA, conjA, B, pB, conjB, copyA, copyB)
         (notwistA, (twists..., map(Returns(false), pB[2])...))
 end
 
+# Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion when callers infer Unions/Any.
 @inline function _block_blas_contract_with_B!(
         C_orig, C, Anew, pAnew, adjA, Bnew, pBnew, adjB, pAB, α, β, backend, allocator, TC
     )
@@ -319,6 +322,7 @@ end
     return nothing
 end
 
+# Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion when callers infer Unions/Any.
 @inline function _block_blas_contract_with_A!(
         C_orig, C, Anew, pAnew, adjA, B, pB, conjB, pAB, α, β, backend, allocator,
         copyB, twistmaskB, TC
@@ -349,6 +353,7 @@ end
     return nothing
 end
 
+# Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion when callers infer Unions/Any.
 function _block_blas_contract!(
         C_orig, C, A, pA, conjA, B, pB, conjB, pAB, α, β, backend, allocator
     )
@@ -395,6 +400,7 @@ function _block_blas_contract!(
     return C_orig
 end
 
+# Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion when callers infer Unions/Any.
 function _block_contract!(
         C, A, pA, conjA, B, pB, conjB, pAB, α, β, backend, allocator
     )

@@ -80,6 +80,7 @@ else
         TK.foreachblock(f, ts...; scheduler = scheduler)
 end
 
+# Untyped `adjA`, `adjB` avoid Julia 1.13+ MethodTable backedge explosion when callers infer abstract types.
 @inline function _matmul_adj!(MC, MA, adjA, MB, adjB, α, β)
     if adjA
         if adjB
@@ -181,10 +182,22 @@ else
     end
 end
 
+# Untyped `T`, `α` avoid Julia 1.13+ MethodTable backedge explosion when callers infer abstract `scalartype(C)`.
 @static if isdefined(TK, :_normalize_scalar)
     @inline _tk_normalize_scalar(T, α) = TK._normalize_scalar(T, α)
 else
     @inline _tk_normalize_scalar(T, α::Union{One, Zero}) = α
     @inline _tk_normalize_scalar(T, α) =
         promote_type(T, typeof(α)) === T ? convert(T, α) : α
+end
+
+# Fork TensorKit implements `Dictionaries.gettoken` on `BlockIterator` (under `AbstractBlockIterator`),
+# whereas registry TensorKit v0.17.x does not and defines `iter[c]` directly on `BlockIterator{<:AbstractTensorMap}`.
+@static if isdefined(TK, :AbstractBlockIterator)
+    @inline function _tk_getblock(b::TK.BlockIterator{<:AbstractTensorMap}, c::Sector)
+        found, token = TK.Dictionaries.gettoken(b, c)
+        return found ? TK.Dictionaries.gettokenvalue(b, token) : block(b.t, c)
+    end
+else
+    @inline _tk_getblock(b::TK.BlockIterator{<:AbstractTensorMap}, c::Sector) = b[c]
 end

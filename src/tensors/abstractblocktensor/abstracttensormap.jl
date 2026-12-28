@@ -41,10 +41,7 @@ mapentries(f, t::AbstractBlockTensorMap) =
 blockcache(x) = x
 blockcache(x::AbstractTensorMap) = (b = TK.blocks(x); b isa TK.BlockIterator{<:AbstractTensorMap} ? b : x)
 getblock(x, c::Sector) = block(x, c)
-@inline function getblock(b::TK.BlockIterator{<:AbstractTensorMap}, c::Sector)
-    found, token = TK.Dictionaries.gettoken(b, c)
-    return found ? TK.Dictionaries.gettokenvalue(b, token) : block(b.t, c)
-end
+@inline getblock(b::TK.BlockIterator{<:AbstractTensorMap}, c::Sector) = _tk_getblock(b, c)
 
 subblockcache(x) = sectortype(x) === Trivial ? x : TK.subblocks(x)
 getsubblock(x, f) = subblock(x, f)

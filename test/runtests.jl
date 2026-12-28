@@ -52,5 +52,8 @@ const GROUP = uppercase(
         @time @safetestset "aqua" begin
             include("aqua.jl")
         end
+        @time @safetestset "load_backedges" begin
+            include("load_backedges.jl")
+        end
     end
 end
