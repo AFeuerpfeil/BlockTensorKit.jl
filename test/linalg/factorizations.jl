@@ -682,11 +682,11 @@ end
     end
 
     if _HAS_TK_BLOCKVIEW
-        @test TensorKit._blockview_releasable(td)
-        @test TensorKit._blockview_releasable(td')
-        @test TensorKit._blockview_releasable(ts)
-        @test TensorKit._blockview_releasable(ts')
-        for t in (td, ts, adapt(JLVector{ComplexF64}, td), adapt(JLVector{ComplexF64}, ts))
+        @test !TensorKit._blockview_releasable(td)
+        @test !TensorKit._blockview_releasable(td')
+        @test !TensorKit._blockview_releasable(ts)
+        @test !TensorKit._blockview_releasable(ts')
+        for t in (adapt(JLVector{ComplexF64}, td), adapt(JLVector{ComplexF64}, ts))
             @test TensorKit._blockview_releasable(t)
         end
     else

@@ -39,9 +39,12 @@ mapentries(f, t::AbstractBlockTensorMap) =
     issparse(t) ? Dict(I => f(x) for (I, x) in nonzero_pairs(t)) : map(f, parent(t))
 
 blockcache(x) = x
-blockcache(x::AbstractTensorMap) = (b = TK.blocks(x); b isa TK.BlockIterator ? b : x)
+blockcache(x::AbstractTensorMap) = (b = TK.blocks(x); b isa TK.BlockIterator{<:AbstractTensorMap} ? b : x)
 getblock(x, c::Sector) = block(x, c)
-getblock(b::TK.BlockIterator, c::Sector) = b[c]
+@inline function getblock(b::TK.BlockIterator{<:AbstractTensorMap}, c::Sector)
+    found, token = TK.Dictionaries.gettoken(b, c)
+    return found ? TK.Dictionaries.gettokenvalue(b, token) : block(b.t, c)
+end
 
 subblockcache(x) = sectortype(x) === Trivial ? x : TK.subblocks(x)
 getsubblock(x, f) = subblock(x, f)
@@ -144,14 +147,19 @@ _zeroblockview(::Type{<:AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, TT}}, d₁:
     _zeroblockview(TT, d₂, d₁)'
 
 @inline _blockview_releasable_eltype(::Type) = false
-@inline _blockview_releasable_eltype(::Type{<:TensorMap}) = true
-@inline _blockview_releasable_eltype(::Type{<:DiagonalTensorMap}) = true
-@inline _blockview_releasable_eltype(::Type{<:TK.SectorVector}) = true
+@inline _blockview_releasable_eltype(::Type{<:TensorMap{<:Any, <:Any, <:Any, <:Any, A}}) where {A} =
+    _tk_storage_type_releasable(A)
+@inline _blockview_releasable_eltype(::Type{<:DiagonalTensorMap{<:Any, <:Any, A}}) where {A} =
+    _tk_storage_type_releasable(A)
+@inline _blockview_releasable_eltype(::Type{<:TK.SectorVector{<:Any, <:Any, A}}) where {A} =
+    _tk_storage_type_releasable(A)
 @inline _blockview_releasable_eltype(
     ::Type{<:AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, TT}}
 ) where {TT} = _blockview_releasable_eltype(TT)
 @inline _blockview_releasable_eltype(::Type{T}) where {T <: AbstractBlockTensorMap} =
     isconcretetype(T) ? _blockview_releasable_eltype(eltype(T)) : false
+
+@inline _tk_storage_type_releasable(::Type) = false
 
 @inline _leaf_releasable(v::TensorMap) = _tk_has_releasable_storage(v.data)
 @inline _leaf_releasable(v::DiagonalTensorMap) = _tk_has_releasable_storage(v.data)

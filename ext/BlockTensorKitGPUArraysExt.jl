@@ -4,6 +4,8 @@ using BlockTensorKit, BlockArrays, GPUArrays, Strided
 using Strided: StridedViews
 using GPUArrays: KernelAbstractions
 
+@inline BlockTensorKit._tk_storage_type_releasable(::Type{<:GPUArrays.AnyGPUVector}) = true
+
 function KernelAbstractions.get_backend(BA::BlockArrays.BlockArray{T, N, A}) where {T, N, A <: AbstractArray{<:StridedView{T, N, <:AnyGPUArray}}}
     return KernelAbstractions.get_backend(first(BA.blocks))
 end
