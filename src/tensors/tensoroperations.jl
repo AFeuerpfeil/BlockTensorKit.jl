@@ -33,7 +33,7 @@ function TO.tensoradd_structure(A::AdjointBlockTensorMap, pA::Index2Tuple, conjA
     return TO.tensoradd_structure(parent(A), adjointtensorindices(A, pA), !conjA)
 end
 
-@inline _unwrap_conj(t::AbstractTensorMap, p::Index2Tuple, c::Bool) = (t, p, c)
+@inline _unwrap_conj(t, p, c) = (t, p, c)
 @inline function _unwrap_conj(t::AdjointTensorMap, p::Index2Tuple, c::Bool)
     return (parent(t), adjointtensorindices(t, p), !c)
 end
@@ -268,7 +268,7 @@ end
 
 # Native block tensor contraction keeping `conjA::Bool, conjB::Bool` as runtime flags
 # rather than constructing `BlockTensorMap{AdjointTensorMap}` types.
-@inline function _isblascontractable(A::AbstractBlockTensorMap, pA::Index2Tuple, conjA::Bool)
+@inline function _isblascontractable(A, pA, conjA)
     scalartype(A) <: LinearAlgebra.BlasFloat || return false
     return conjA ? (pA[1] === domainind(A) && pA[2] === codomainind(A)) :
         (pA[1] === codomainind(A) && pA[2] === domainind(A))
@@ -292,12 +292,8 @@ function _block_contraction_twistmasks(A, pA, conjA, B, pB, conjB, copyA, copyB)
 end
 
 @inline function _block_blas_contract_with_B!(
-        C_orig::AbstractTensorMap, C::AbstractBlockTensorMap,
-        Anew::AbstractBlockTensorMap, pAnew::Index2Tuple, adjA::Bool,
-        Bnew::AbstractBlockTensorMap, pBnew::Index2Tuple, adjB::Bool,
-        pAB::Index2Tuple, α::Number, β::Number,
-        backend, allocator, ::Type{TC}
-    ) where {TC}
+        C_orig, C, Anew, pAnew, adjA, Bnew, pBnew, adjB, pAB, α, β, backend, allocator, TC
+    )
     ipAB = TO.oindABinC(pAB, pAnew, pBnew)
     copyC = (C_orig isa AdjointTensorMap) || !TO.isblasdestination(C, ipAB)
 
@@ -324,13 +320,9 @@ end
 end
 
 @inline function _block_blas_contract_with_A!(
-        C_orig::AbstractTensorMap, C::AbstractBlockTensorMap,
-        Anew::AbstractBlockTensorMap, pAnew::Index2Tuple, adjA::Bool,
-        B::AbstractBlockTensorMap, pB::Index2Tuple, conjB::Bool,
-        pAB::Index2Tuple, α::Number, β::Number,
-        backend, allocator,
-        copyB::Bool, twistmaskB, ::Type{TC}
-    ) where {TC}
+        C_orig, C, Anew, pAnew, adjA, B, pB, conjB, pAB, α, β, backend, allocator,
+        copyB, twistmaskB, TC
+    )
     if copyB
         Bnew = TO.tensoralloc_add(TC, B, pB, conjB, Val(true), allocator)
         try
@@ -358,11 +350,7 @@ end
 end
 
 function _block_blas_contract!(
-        C_orig::AbstractTensorMap, C::AbstractBlockTensorMap,
-        A::AbstractBlockTensorMap, pA::Index2Tuple, conjA::Bool,
-        B::AbstractBlockTensorMap, pB::Index2Tuple, conjB::Bool,
-        pAB::Index2Tuple, α::Number, β::Number,
-        backend, allocator
+        C_orig, C, A, pA, conjA, B, pB, conjB, pAB, α, β, backend, allocator
     )
     bstyle = BraidingStyle(sectortype(C))
     bstyle isa SymmetricBraiding ||
@@ -408,11 +396,7 @@ function _block_blas_contract!(
 end
 
 function _block_contract!(
-        C::AbstractTensorMap,
-        A::AbstractTensorMap, pA::Index2Tuple, conjA::Bool,
-        B::AbstractTensorMap, pB::Index2Tuple, conjB::Bool,
-        pAB::Index2Tuple, α::Number, β::Number,
-        backend, allocator
+        C, A, pA, conjA, B, pB, conjB, pAB, α, β, backend, allocator
     )
     length(pA[2]) == length(pB[1]) ||
         throw(IndexError("number of contracted indices does not match"))

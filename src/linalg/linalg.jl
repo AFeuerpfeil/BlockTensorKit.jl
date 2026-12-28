@@ -46,7 +46,7 @@ struct _FlatBlock{A, BS}
     adj::Bool
 end
 
-@inline function _flat_bs(t::TensorMap)
+@inline function _flat_bs(t)
     if sectortype(t) === Trivial
         return (dim(codomain(t)), dim(domain(t)))
     else
@@ -63,9 +63,7 @@ end
     return _FlatBlock(p.data, _flat_bs(p), !adj)
 end
 
-@inline function _can_flat_mul(
-        C::AbstractBlockTensorMap, A::AbstractBlockTensorMap, B::AbstractBlockTensorMap, α::Number
-    )
+@inline function _can_flat_mul(C, A, B, α)::Bool
     TC = scalartype(C)
     return TC <: LinearAlgebra.BlasFloat &&
         scalartype(A) === TC &&
@@ -76,12 +74,9 @@ end
         eltype(B) <: _FlatLeaf
 end
 
-@inline function _sector_gemm!(
-        c::_FlatBlock{AC, Tuple{Int, Int}},
-        a::_FlatBlock{AA, Tuple{Int, Int}},
-        b::_FlatBlock{AB, Tuple{Int, Int}},
-        α::TC,
-    ) where {AC, AA, AB, TC}
+# Single-method signature avoids uncovered MethodTable backedges in Julia 1.13+
+# when callers infer abstract `_FlatBlock` / `α` types during pkgimage loading.
+@inline function _sector_gemm!(c, a, b, α)
     if c.adj
         return _sector_gemm!(
             _FlatBlock(c.data, c.bs, false),
@@ -90,54 +85,40 @@ end
             conj(α),
         )
     end
-    (c.bs[1] == 0 || c.bs[2] == 0 || a.bs[1] == 0 || a.bs[2] == 0 || b.bs[1] == 0 || b.bs[2] == 0) &&
-        return nothing
-    MC = reshape(c.data, c.bs)
-    try
-        MA = reshape(a.data, a.bs)
+    if c.bs isa Tuple{Int, Int}
+        (c.bs[1] == 0 || c.bs[2] == 0 || a.bs[1] == 0 || a.bs[2] == 0 || b.bs[1] == 0 || b.bs[2] == 0) &&
+            return nothing
+        MC = reshape(c.data, c.bs)
         try
-            MB = reshape(b.data, b.bs)
+            MA = reshape(a.data, a.bs)
             try
-                _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, one(TC))
+                MB = reshape(b.data, b.bs)
+                try
+                    _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, one(α))
+                finally
+                    _tk_release_blockview!(MB)
+                end
             finally
-                _tk_release_blockview!(MB)
+                _tk_release_blockview!(MA)
             end
         finally
-            _tk_release_blockview!(MA)
+            _tk_release_blockview!(MC)
         end
-    finally
-        _tk_release_blockview!(MC)
-    end
-    return nothing
-end
-
-function _sector_gemm!(
-        c::_FlatBlock{AC, BS},
-        a::_FlatBlock{AA, BS},
-        b::_FlatBlock{AB, BS},
-        α::TC,
-    ) where {AC, AA, AB, BS, TC}
-    if c.adj
-        return _sector_gemm!(
-            _FlatBlock(c.data, c.bs, false),
-            _FlatBlock(b.data, b.bs, !b.adj),
-            _FlatBlock(a.data, a.bs, !a.adj),
-            conj(α),
-        )
+        return nothing
     end
     return _tk_dense_block_mul!(
-        c.data, c.bs, a.data, a.bs, a.adj, b.data, b.bs, b.adj, α, one(TC)
+        c.data, c.bs, a.data, a.bs, a.adj, b.data, b.bs, b.adj, α, one(α)
     )
 end
 
-@inline function _mat_dims(t::AbstractBlockTensorMap)
+@inline function _mat_dims(t)
     sz = size(t)
     m = prod(TT.getindices(sz, codomainind(t)); init = 1)
     n = prod(TT.getindices(sz, domainind(t)); init = 1)
     return m, n
 end
 
-function _pack_flat_dense(t::BlockTensorMap, adj::Bool = false)
+function _pack_flat_dense(t, adj = false)
     m, n = _mat_dims(t)
     src = reshape(parent(t), (m, n))
     b11 = _flatblock(src[1, 1], adj)
@@ -157,7 +138,7 @@ function _pack_flat_dense(t::BlockTensorMap, adj::Bool = false)
     end
 end
 
-function _pack_flat_entries(t::AbstractBlockTensorMap, contract_codomain::Bool, adj::Bool)
+function _pack_flat_entries(t, contract_codomain, adj)
     sz = size(t)
     lin_cod = LinearIndices(TT.getindices(sz, codomainind(t)))
     lin_dom = LinearIndices(TT.getindices(sz, domainind(t)))
@@ -175,12 +156,7 @@ function _pack_flat_entries(t::AbstractBlockTensorMap, contract_codomain::Bool, 
     return entries
 end
 
-@noinline function _flat_dense_mul!(
-        flatC::Matrix{_FlatBlock{AC, BS}},
-        flatA::Matrix{_FlatBlock{AA, BS}},
-        flatB::Matrix{_FlatBlock{AB, BS}},
-        α::TC,
-    ) where {AC, AA, AB, BS, TC}
+@noinline function _flat_dense_mul!(flatC, flatA, flatB, α)
     mC, nC = size(flatC)
     K = size(flatA, 2)
     @inbounds for j in 1:nC, k in 1:K
@@ -192,12 +168,7 @@ end
     return nothing
 end
 
-@noinline function _flat_sparse_to_dense_mul!(
-        flatC::Matrix{_FlatBlock{AC, BS}},
-        entriesA::Vector{Tuple{Int, Int, _FlatBlock{AA, BS}}},
-        entriesB::Vector{Tuple{Int, Int, _FlatBlock{AB, BS}}},
-        α::TC,
-    ) where {AC, AA, AB, BS, TC}
+@noinline function _flat_sparse_to_dense_mul!(flatC, entriesA, entriesB, α)
     sort!(entriesA; by = first)
     sort!(entriesB; by = first)
     nA, nB = length(entriesA), length(entriesB)
@@ -232,11 +203,7 @@ end
     return nothing
 end
 
-@noinline function _flat_sparse_output_lins(
-        entriesA::Vector{Tuple{Int, Int, _FlatBlock{AA, BS}}},
-        entriesB::Vector{Tuple{Int, Int, _FlatBlock{AB, BS}}},
-        mC::Int,
-    ) where {AA, AB, BS}
+@noinline function _flat_sparse_output_lins(entriesA, entriesB, mC)
     sort!(entriesA; by = first)
     sort!(entriesB; by = first)
     lins = Set{Int}()
@@ -273,13 +240,7 @@ end
     return lins
 end
 
-@noinline function _flat_sparse_to_sparse_mul!(
-        flatC::Dict{Int, _FlatBlock{AC, BS}},
-        entriesA::Vector{Tuple{Int, Int, _FlatBlock{AA, BS}}},
-        entriesB::Vector{Tuple{Int, Int, _FlatBlock{AB, BS}}},
-        mC::Int,
-        α::TC,
-    ) where {AC, AA, AB, BS, TC}
+@noinline function _flat_sparse_to_sparse_mul!(flatC, entriesA, entriesB, mC, α)
     nA, nB = length(entriesA), length(entriesB)
     iA = iB = 1
     @inbounds while iA <= nA && iB <= nB
@@ -313,13 +274,7 @@ end
     return nothing
 end
 
-function _flat_block_mul!(
-        C::AbstractBlockTensorMap,
-        A::AbstractBlockTensorMap, adjA::Bool,
-        B::AbstractBlockTensorMap, adjB::Bool,
-        α_raw::Number,
-        allocator = nothing,
-    )
+function _flat_block_mul!(C, A, adjA, B, adjB, α_raw, allocator = nothing)
     (nonzero_length(A) == 0 || nonzero_length(B) == 0 || length(C) == 0) && return C
     TC = scalartype(C)
     α = α_raw isa One ? one(TC) : (α_raw isa Zero ? zero(TC) : convert(TC, α_raw))
@@ -385,13 +340,7 @@ end
 @inline (f::_SelectKey)(I::CartesianIndex) = CartesianIndex(TT.getindices(I.I, f.inds))
 
 # Generic fallback for `BraidingTensor` / non-`BlasFloat` / mixed scalars / abstract eltypes
-@noinline function _generic_block_mul!(
-        C::AbstractBlockTensorMap,
-        A::AbstractBlockTensorMap, adjA::Bool,
-        B::AbstractBlockTensorMap, adjB::Bool,
-        α::Number,
-        allocator = nothing,
-    )
+@noinline function _generic_block_mul!(C, A, adjA, B, adjB, α, allocator = nothing)
     (nonzero_length(A) == 0 || nonzero_length(B) == 0) && return C
     codA = adjA ? domainind(A) : codomainind(A)
     domA = adjA ? codomainind(A) : domainind(A)
@@ -440,13 +389,11 @@ end
     return C
 end
 
-function _block_mul!(
-        C::AbstractBlockTensorMap,
-        A::AbstractBlockTensorMap, adjA::Bool,
-        B::AbstractBlockTensorMap, adjB::Bool,
-        α::Number, β::Number,
-        allocator = nothing,
-    )
+# Keep internal dispatch helpers untyped so Julia 1.13+ pkgimage loading does not
+# record uncovered MethodTable backedges with 3-arg Unions of BlockTensorMap/
+# SparseBlockTensorMap/JordanMPOTensor when callers infer `α::Any` (quadratic scan in
+# `_typename_add_backedge` / `jl_types_equal`). Public `mul!` remains typed below.
+function _block_mul!(C, A, adjA, B, adjB, α, β, allocator = nothing)
     VA = adjA ? adjoint(space(A)) : space(A)
     VB = adjB ? adjoint(space(B)) : space(B)
     _check_mul_spaces(space(C), VA, VB)
@@ -472,10 +419,7 @@ function LinearAlgebra.mul!(
     return _block_mul!(C, A, false, B, false, α, β)
 end
 
-@noinline function increasemulindex!(
-        C::AbstractBlockTensorMap, A::AbstractTensorMap, B::AbstractTensorMap,
-        α::Number, β::Number, I, allocator = nothing,
-    )
+@noinline function increasemulindex!(C, A, B, α, β, I, allocator = nothing)
     return if haskey(C, I)
         C[I] = _mul!!(C[I], A, B, α, β)
     elseif istemp(C)

@@ -61,9 +61,10 @@ end
 
 # scalar normalization to prevent specialization explosion on Bool/Int/Float
 # while preserving `One()`/`Zero()` fast paths and wider scalar precision
-# (e.g. Float64 on Float32/Int tensors)
-@inline _norm_alpha(::Type{T}, α::Number) where {T <: Number} = _tk_normalize_scalar(T, α)
-@inline _norm_beta(::Type{T}, β::Number) where {T <: Number} = _tk_normalize_scalar(T, β)
+# (e.g. Float64 on Float32/Int tensors). Keep untyped so callers with abstract
+# `scalartype(C)` do not emit uncovered MethodTable backedges on Julia 1.13+.
+@inline _norm_alpha(T, α) = _tk_normalize_scalar(T, α)
+@inline _norm_beta(T, β) = _tk_normalize_scalar(T, β)
 
 # blockwise updates
 # -----------------

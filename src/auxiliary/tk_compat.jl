@@ -71,7 +71,7 @@ else
         TK.foreachblock(f, ts...; scheduler = scheduler)
 end
 
-@inline function _matmul_adj!(MC, MA, adjA::Bool, MB, adjB::Bool, α, β)
+@inline function _matmul_adj!(MC, MA, adjA, MB, adjB, α, β)
     if adjA
         if adjB
             mul!(MC, adjoint(MA), adjoint(MB), α, β)
@@ -173,9 +173,9 @@ else
 end
 
 @static if isdefined(TK, :_normalize_scalar)
-    @inline _tk_normalize_scalar(::Type{T}, α) where {T} = TK._normalize_scalar(T, α)
+    @inline _tk_normalize_scalar(T, α) = TK._normalize_scalar(T, α)
 else
-    @inline _tk_normalize_scalar(::Type{T}, α::Union{One, Zero}) where {T} = α
-    @inline _tk_normalize_scalar(::Type{T}, α::Number) where {T} =
+    @inline _tk_normalize_scalar(T, α::Union{One, Zero}) = α
+    @inline _tk_normalize_scalar(T, α) =
         promote_type(T, typeof(α)) === T ? convert(T, α) : α
 end
