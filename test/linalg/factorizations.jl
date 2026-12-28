@@ -563,26 +563,135 @@ TensorKit.block(t::_TestNonReleasableTM, c::Sector) = t.blks[c]
 TensorKit.blocksectors(t::_TestNonReleasableTM) = keys(t.blks)
 TensorKit.storagetype(::Type{_TestNonReleasableTM{T, S, I, M}}) where {T, S, I, M} = Vector{T}
 
+struct _TestTrackedMat{T} <: AbstractMatrix{T}
+    data::Matrix{T}
+    freed::Base.RefValue{Int}
+    label::Symbol
+end
+Base.size(A::_TestTrackedMat) = size(A.data)
+Base.getindex(A::_TestTrackedMat, i::Int) = A.data[i]
+Base.getindex(A::_TestTrackedMat, I::Vararg{Int, 2}) = A.data[I...]
+Base.setindex!(A::_TestTrackedMat, v, i::Int) = (A.data[i] = v)
+Base.setindex!(A::_TestTrackedMat, v, I::Vararg{Int, 2}) = (A.data[I...] = v)
+
+struct _TestTrackedVec{T} <: AbstractVector{T}
+    data::Vector{T}
+    freed::Base.RefValue{Int}
+end
+Base.size(v::_TestTrackedVec) = size(v.data)
+Base.getindex(v::_TestTrackedVec, i::Int) = v.data[i]
+Base.setindex!(v::_TestTrackedVec, x, i::Int) = (v.data[i] = x)
+
+struct _TestReleasableTM{T, S <: IndexSpace, I <: Sector} <: AbstractTensorMap{T, S, 1, 1}
+    V::TensorMapSpace{S, 1, 1}
+    blks::TensorKit.SectorDict{I, Matrix{T}}
+    freed::Base.RefValue{Int}
+end
+TensorKit.space(t::_TestReleasableTM) = t.V
+TensorKit.block(t::_TestReleasableTM, c::Sector) = _TestTrackedMat(copy(t.blks[c]), t.freed, :rel)
+TensorKit.blocksectors(t::_TestReleasableTM) = keys(t.blks)
+TensorKit.storagetype(::Type{_TestReleasableTM{T, S, I}}) where {T, S, I} = _TestTrackedVec{T}
+
+const _HAS_TK_BLOCKVIEW = isdefined(TensorKit, :_blockview_releasable) &&
+    isdefined(TensorKit, :_release_blockview!) &&
+    isdefined(TensorKit, :_blockview) &&
+    isdefined(TensorKit, :_foreachblock)
+
+@static if _HAS_TK_BLOCKVIEW
+    TensorKit._blockview_releasable(::_TestReleasableTM) = true
+    TensorKit._blockview(t::_TestReleasableTM, c::Sector) = block(t, c)
+    function TensorKit._release_blockview!(A::_TestTrackedMat)
+        A.freed[] += 1
+        return nothing
+    end
+end
+@static if isdefined(TensorKit, :_has_releasable_storage)
+    TensorKit._has_releasable_storage(::_TestTrackedVec) = true
+end
+
+# Tracked storage for verifying truncate_domain!/truncate_codomain! release temps & subviews
+struct _TestTruncVec{T} <: AbstractVector{T}
+    data::Vector{T}
+end
+Base.size(v::_TestTruncVec) = size(v.data)
+Base.getindex(v::_TestTruncVec, i::Int) = v.data[i]
+Base.setindex!(v::_TestTruncVec, x, i::Int) = (v.data[i] = x)
+Base.similar(::_TestTruncVec{T}, ::Type{S}, dims::Dims{1}) where {T, S} = _TestTruncVec(Vector{S}(undef, dims))
+
+struct _TestTruncMat{T} <: AbstractMatrix{T}
+    data::Matrix{T}
+    tag::Symbol
+end
+Base.size(A::_TestTruncMat) = size(A.data)
+Base.getindex(A::_TestTruncMat, i::Int) = A.data[i]
+Base.getindex(A::_TestTruncMat, I::Vararg{Int, 2}) = A.data[I...]
+Base.setindex!(A::_TestTruncMat, v, i::Int) = (A.data[i] = v)
+Base.setindex!(A::_TestTruncMat, v, I::Vararg{Int, 2}) = (A.data[I...] = v)
+function Base.view(A::_TestTruncMat{T}, r, c) where {T}
+    # Return a SubArray whose parent is a freshly derived _TestTruncMat (simulating GPU derived view)
+    derived = _TestTruncMat(A.data, :derived_parent)
+    return invoke(Base.view, Tuple{AbstractMatrix{T}, Any, Any}, derived, r, c)
+end
+function Base.view(A::_TestTruncMat{T}, r::AbstractUnitRange, c::AbstractUnitRange) where {T}
+    derived = _TestTruncMat(A.data, :derived_parent)
+    return SubArray(derived, (r, c))
+end
+Base.BroadcastStyle(::Type{<:_TestTruncMat}) = Broadcast.ArrayStyle{_TestTruncMat}()
+function Base.similar(bc::Broadcast.Broadcasted{Broadcast.ArrayStyle{_TestTruncMat}}, ::Type{ElType}) where {ElType}
+    return _TestTruncMat(Array{ElType}(undef, axes(bc)), :bcast)
+end
+
+const _TRUNC_FREED = Ref(0)
+const _TRUNC_DERIVED_FREED = Ref(0)
+struct _TestTruncTM{T, S <: IndexSpace, I <: Sector} <: AbstractTensorMap{T, S, 1, 1}
+    V::TensorMapSpace{S, 1, 1}
+    blks::TensorKit.SectorDict{I, Matrix{T}}
+end
+TensorKit.space(t::_TestTruncTM) = t.V
+TensorKit.block(t::_TestTruncTM, c::Sector) = _TestTruncMat(t.blks[c], :blk)
+TensorKit.blocksectors(t::_TestTruncTM) = keys(t.blks)
+TensorKit.blocktype(::Type{_TestTruncTM{T, S, I}}) where {T, S, I} = _TestTruncMat{T}
+TensorKit.storagetype(::Type{_TestTruncTM{T, S, I}}) where {T, S, I} = _TestTruncVec{T}
+BlockTensorKit.similar_dense(::Type{_TestTruncMat{T}}, sz::Dims{2}) where {T} =
+    _TestTruncMat(Matrix{T}(undef, sz), :dense_tmp)
+@static if _HAS_TK_BLOCKVIEW
+    function TensorKit._release_blockview!(A::_TestTruncMat)
+        if A.tag === :dense_tmp
+            _TRUNC_FREED[] += 1
+        elseif A.tag === :derived_parent
+            _TRUNC_DERIVED_FREED[] += 1
+        end
+        return nothing
+    end
+end
+
 @testset "Internal blockview protocol" begin
     Vu = SumSpace(U1Space(0 => 3, 1 => 2), U1Space(0 => 2, 1 => 1))
     td = randn(ComplexF64, Vu ← Vu)
     ts = spzeros(ComplexF64, Vu ← Vu)
     ts[1, 1] = randn(ComplexF64, eachspace(ts)[1, 1])
 
-    @test TensorKit._blockview_releasable(td)
-    @test TensorKit._blockview_releasable(td')
-    @test TensorKit._blockview_releasable(ts)
-    @test TensorKit._blockview_releasable(ts')
-
     for t in (td, ts, adapt(JLVector{ComplexF64}, td), adapt(JLVector{ComplexF64}, ts))
-        @test TensorKit._blockview_releasable(t)
         seen = Sector[]
-        TensorKit._foreachblock(t) do c, (b,)
+        BlockTensorKit._tk_foreachblock(t) do c, (b,)
             push!(seen, c)
             @test Array.(b.blocks) == Array.(block(t, c).blocks)
             return nothing
         end
         @test Set(seen) == Set(blocksectors(t))
+    end
+
+    if _HAS_TK_BLOCKVIEW
+        @test TensorKit._blockview_releasable(td)
+        @test TensorKit._blockview_releasable(td')
+        @test TensorKit._blockview_releasable(ts)
+        @test TensorKit._blockview_releasable(ts')
+        for t in (td, ts, adapt(JLVector{ComplexF64}, td), adapt(JLVector{ComplexF64}, ts))
+            @test TensorKit._blockview_releasable(t)
+        end
+    else
+        @test !BlockTensorKit._tk_blockview_releasable(td)
+        @test !BlockTensorKit._tk_blockview_releasable(ts)
     end
 
     # Non-releasable custom inner AbstractTensorMap stays non-releasable
@@ -592,10 +701,72 @@ TensorKit.storagetype(::Type{_TestNonReleasableTM{T, S, I, M}}) where {T, S, I, 
     w = _TestNonReleasableTM(Vc ← Vc, TensorKit.SectorDict(U1Irrep(0) => b0, U1Irrep(1) => b1))
     Vs = SumSpace(Vc)
     bt_nr = BlockTensorMap(fill(w, 1, 1), Vs ← Vs)
-    @test !TensorKit._blockview_releasable(bt_nr)
-    TensorKit._foreachblock(bt_nr) do c, (blk,)
+    @test !BlockTensorKit._tk_blockview_releasable(bt_nr)
+    BlockTensorKit._tk_foreachblock(bt_nr) do c, (blk,)
         @test blk.blocks[1, 1] === (c == U1Irrep(0) ? b0 : b1)
         return nothing
+    end
+
+    # A14: heterogeneous BlockTensorMap{AbstractTensorMap} decides per leaf
+    if _HAS_TK_BLOCKVIEW
+        rel_freed = Ref(0)
+        nr_freed = Ref(0)
+        t_rel = _TestReleasableTM(Vc ← Vc, TensorKit.SectorDict(U1Irrep(0) => copy(b0), U1Irrep(1) => copy(b1)), rel_freed)
+        nr_mat0 = _TestTrackedMat(copy(b0), nr_freed, :nr)
+        nr_mat1 = _TestTrackedMat(copy(b1), nr_freed, :nr)
+        t_nr_tracked = _TestNonReleasableTM(Vc ← Vc, TensorKit.SectorDict(U1Irrep(0) => nr_mat0, U1Irrep(1) => nr_mat1))
+        V2h = SumSpace(Vc, Vc)
+        entries_mixed = Matrix{AbstractTensorMap{ComplexF64, U1Space, 1, 1}}(undef, 1, 2)
+        entries_mixed[1, 1] = t_rel
+        entries_mixed[1, 2] = t_nr_tracked
+        bt_mixed = BlockTensorMap(entries_mixed, Vs ← V2h)
+        @test TensorKit._blockview_releasable(bt_mixed)
+        TensorKit._foreachblock(bt_mixed) do c, (blk,)
+            @test size(blk) == (2, 4)
+            return nothing
+        end
+        @test rel_freed[] == 2
+        @test nr_freed[] == 0
+
+        # Heterogeneous with CPU TensorMap (non-releasable storage) + non-releasable leaf
+        tm_cpu = randn(ComplexF64, Vc ← Vc)
+        entries_cpu = Matrix{AbstractTensorMap{ComplexF64, U1Space, 1, 1}}(undef, 1, 2)
+        entries_cpu[1, 1] = tm_cpu
+        entries_cpu[1, 2] = w
+        bt_cpu_mixed = BlockTensorMap(entries_cpu, Vs ← V2h)
+        @test !TensorKit._blockview_releasable(bt_cpu_mixed)
+
+        # A13: truncate_domain! / truncate_codomain! release dst_dense, src_dense, and SubArray parents
+        Vsrc = U1Space(0 => 4, 1 => 3)
+        Vdst = U1Space(0 => 2, 1 => 2)
+        tsrc_dom = BlockTensorMap(
+            fill(_TestTruncTM(Vdst ← Vsrc, TensorKit.SectorDict(U1Irrep(0) => randn(ComplexF64, 2, 4), U1Irrep(1) => randn(ComplexF64, 2, 3))), 1, 1),
+            SumSpace(Vdst) ← SumSpace(Vsrc),
+        )
+        tdst_dom = BlockTensorMap(
+            fill(_TestTruncTM(Vdst ← Vdst, TensorKit.SectorDict(U1Irrep(0) => zeros(ComplexF64, 2, 2), U1Irrep(1) => zeros(ComplexF64, 2, 2))), 1, 1),
+            SumSpace(Vdst) ← SumSpace(Vdst),
+        )
+        inds = TensorKit.SectorDict(U1Irrep(0) => 1:2, U1Irrep(1) => 2:3)
+        _TRUNC_FREED[] = 0
+        _TRUNC_DERIVED_FREED[] = 0
+        TensorKit.Factorizations.truncate_domain!(tdst_dom, tsrc_dom, inds)
+        @test _TRUNC_FREED[] == 4 # 2 sectors * (dst_dense + src_dense)
+        @test _TRUNC_DERIVED_FREED[] == 2 * (1 + 1 + 1) # 1 in copy_dense!, 1 in view(src_dense,:,I), 1 in copy_blocks!
+
+        tsrc_cod = BlockTensorMap(
+            fill(_TestTruncTM(Vsrc ← Vdst, TensorKit.SectorDict(U1Irrep(0) => randn(ComplexF64, 4, 2), U1Irrep(1) => randn(ComplexF64, 3, 2))), 1, 1),
+            SumSpace(Vsrc) ← SumSpace(Vdst),
+        )
+        tdst_cod = BlockTensorMap(
+            fill(_TestTruncTM(Vdst ← Vdst, TensorKit.SectorDict(U1Irrep(0) => zeros(ComplexF64, 2, 2), U1Irrep(1) => zeros(ComplexF64, 2, 2))), 1, 1),
+            SumSpace(Vdst) ← SumSpace(Vdst),
+        )
+        _TRUNC_FREED[] = 0
+        _TRUNC_DERIVED_FREED[] = 0
+        TensorKit.Factorizations.truncate_codomain!(tdst_cod, tsrc_cod, inds)
+        @test _TRUNC_FREED[] == 4
+        @test _TRUNC_DERIVED_FREED[] == 2 * (1 + 1 + 1)
     end
 
     # Mismatched sector supports in truncate_domain! / truncate_codomain!
@@ -616,4 +787,51 @@ TensorKit.storagetype(::Type{_TestNonReleasableTM{T, S, I, M}}) where {T, S, I, 
     Hpd = td_real' * td_real + one(td_real)
     @test isposdef!(copy(Hpd))
     @test !isposdef!(copy(-one(td_real)))
+end
+
+@testset "Factorizations with U1Space symmetry" begin
+    Vu1 = SumSpace(U1Space(-1 => 2, 0 => 3, 1 => 2), U1Space(0 => 2, 1 => 1))
+    Vu2 = SumSpace(U1Space(-1 => 1, 0 => 2, 1 => 2), U1Space(0 => 1, 1 => 2))
+    for T in (Float64, ComplexF64)
+        for t in (randn(T, Vu1 ← Vu2), randn(T, Vu1 ← Vu1), sprand(T, Vu1 ← Vu2, 0.7))
+            Q, R = qr_compact(t)
+            @test Q * R ≈ t
+            @test isisometric(Q)
+
+            Q, R = qr_full(t)
+            @test Q * R ≈ t
+            @test isunitary(Q)
+
+            L, Q = lq_compact(t)
+            @test L * Q ≈ t
+            @test isisometric(Q; side = :right)
+
+            U, S, Vᴴ = svd_compact(t)
+            @test U * S * Vᴴ ≈ t
+            @test isisometric(U)
+            @test isisometric(Vᴴ; side = :right)
+
+            Ut, St, Vᴴt, ϵ = svd_trunc(t; trunc = truncrank(3))
+            @test norm(Ut * St * Vᴴt - t) ≈ ϵ atol = 100 * eps(norm(t))
+            @test isisometric(Ut)
+            @test isisometric(Vᴴt; side = :right)
+
+            Nl = left_null(t)
+            @test isisometric(Nl)
+            @test norm(Nl' * t) ≈ 0 atol = 100 * eps(norm(t))
+
+            Nr = right_null(t)
+            @test isisometric(Nr; side = :right)
+            @test norm(t * Nr') ≈ 0 atol = 100 * eps(norm(t))
+        end
+
+        A = randn(T, Vu1 ← Vu1)
+        H = A' * A
+        D, V = eigh_full(H)
+        @test H * V ≈ V * D
+        @test isunitary(V)
+
+        Dc, Vc = eig_full(A)
+        @test A * Vc ≈ Vc * Dc
+    end
 end

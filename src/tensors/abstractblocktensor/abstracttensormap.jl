@@ -135,9 +135,9 @@ _zeroblockview(::Type{TT}, d₁::Int, d₂::Int) where {TT <: AbstractTensorMap}
 function _zeroblockview(::Type{TT}, d₁::Int, d₂::Int) where {TT <: TensorMap}
     data = zerovector!(similar(storagetype(TT), d₁ * d₂))
     try
-        return TK._make_block_mat(data, 1:(d₁ * d₂), (d₁, d₂))::TK.blocktype(TT)
+        return _tk_make_block_mat(data, 1:(d₁ * d₂), (d₁, d₂))::TK.blocktype(TT)
     finally
-        TK._release_blockview!(data)
+        _tk_release_blockview!(data)
     end
 end
 _zeroblockview(::Type{<:AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, TT}}, d₁::Int, d₂::Int) where {TT} =
@@ -153,19 +153,31 @@ _zeroblockview(::Type{<:AdjointTensorMap{<:Any, <:Any, <:Any, <:Any, TT}}, d₁:
 @inline _blockview_releasable_eltype(::Type{T}) where {T <: AbstractBlockTensorMap} =
     isconcretetype(T) ? _blockview_releasable_eltype(eltype(T)) : false
 
-@inline function TK._blockview_releasable(t::AbstractBlockTensorMap)
-    _blockview_releasable_eltype(eltype(t)) && return true
-    return all(TK._blockview_releasable, nonzero_values(t))
-end
+@inline _leaf_releasable(v::TensorMap) = _tk_has_releasable_storage(v.data)
+@inline _leaf_releasable(v::DiagonalTensorMap) = _tk_has_releasable_storage(v.data)
+@inline _leaf_releasable(v::TK.SectorVector) = _tk_has_releasable_storage(v.data)
+@inline _leaf_releasable(v::AdjointTensorMap) = _leaf_releasable(parent(v))
+@inline _leaf_releasable(v::AbstractBlockTensorMap) = _tk_blockview_releasable(v)
+@inline _leaf_releasable(v) = _tk_blockview_releasable(v)
 
-function TK._release_blockview!(b::BlockMatrix)
-    for blk in b.blocks
-        TK._release_blockview!(blk)
+function _release_blockview_for!(t::AbstractBlockTensorMap, b::BlockMatrix)
+    if _blockview_releasable_eltype(eltype(t))
+        _tk_release_blockview!(b)
+        return nothing
+    end
+    entries = parent(t)
+    blks = b.blocks
+    for (k, I) in enumerate(eachindex(IndexCartesian(), t))
+        if !issparse(t) || haskey(entries, I)
+            _release_blockview_for!(entries[I], blks[k])
+        else
+            _tk_release_blockview!(blks[k])
+        end
     end
     return nothing
 end
 
-function TK._blockview(t::AbstractBlockTensorMap, c::Sector)
+function _blockview_impl(t::AbstractBlockTensorMap, c::Sector)
     sectortype(t) == typeof(c) || throw(SectorMismatch())
     rowdims = _blockdims(codomain(t), c)
     coldims = _blockdims(domain(t), c)
@@ -177,7 +189,7 @@ function TK._blockview(t::AbstractBlockTensorMap, c::Sector)
     try
         for (k, I) in enumerate(inds)
             allblocks[k] = if !issparse(t) || haskey(entries, I)
-                TK._blockview(entries[I], c)
+                _tk_blockview(entries[I], c)
             else
                 i, j = Tuple(cart_blocks[k])
                 _zeroblockview(eltype(t), rowdims[i], coldims[j])
@@ -188,14 +200,58 @@ function TK._blockview(t::AbstractBlockTensorMap, c::Sector)
         for k in nfilled:-1:1
             I = inds[k]
             if !issparse(t) || haskey(entries, I)
-                TK._blockview_releasable(entries[I]) && TK._release_blockview!(allblocks[k])
+                _release_blockview_for!(entries[I], allblocks[k])
             else
-                TK._release_blockview!(allblocks[k])
+                _tk_release_blockview!(allblocks[k])
             end
         end
         rethrow()
     end
     return mortar(allblocks, rowdims, coldims)
+end
+
+@static if isdefined(TK, :_blockview_releasable)
+    @inline function TK._blockview_releasable(t::AbstractBlockTensorMap)
+        _blockview_releasable_eltype(eltype(t)) && return true
+        return any(_leaf_releasable, nonzero_values(t))
+    end
+end
+
+@static if isdefined(TK, :_release_blockview!)
+    function TK._release_blockview!(b::BlockMatrix)
+        for blk in b.blocks
+            _tk_release_blockview!(blk)
+        end
+        return nothing
+    end
+end
+
+@static if isdefined(TK, :_blockview)
+    TK._blockview(t::AbstractBlockTensorMap, c::Sector) = _blockview_impl(t, c)
+end
+
+@static if isdefined(TK, :_foreachblock)
+    function TK._foreachblock(
+            f, t::AbstractBlockTensorMap, ts::Vararg{Any, N}; scheduler = nothing
+        ) where {N}
+        tensors = (t, ts...)
+        allsectors = union(map(blocksectors, tensors)...)
+        for c in allsectors
+            _with_tk_blockviews(f, c, (), t, ts...)
+        end
+        return nothing
+    end
+    function TK._foreachblock(f, t::AbstractBlockTensorMap; scheduler = nothing)
+        for c in blocksectors(t)
+            b = _tk_blockview(t, c)
+            try
+                f(c, (b,))
+            finally
+                _release_blockview_for!(t, b)
+            end
+        end
+        return nothing
+    end
 end
 
 # TODO: this might get fixed once new tensormap is implemented

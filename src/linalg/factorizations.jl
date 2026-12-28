@@ -24,7 +24,7 @@ for f! in (
         :left_polar!, :right_polar!,
     )
     @eval function MAK.$f!(t::AbstractBlockTensorMap, F, alg::AbstractAlgorithm)
-        TK._foreachblock(t, F...) do _, (tblock, Fblocks...)
+        _tk_foreachblock(t, F...) do _, (tblock, Fblocks...)
             Fblocks′ = MAK.$f!(copy_dense!(similar_dense(tblock), tblock), alg)
             # deal with the case where the output is not in-place
             for (b′, b) in zip(Fblocks′, Fblocks)
@@ -43,7 +43,7 @@ for f! in (
         :project_hermitian!, :project_antihermitian!, :project_isometric!,
     )
     @eval function MAK.$f!(t::AbstractBlockTensorMap, N, alg::AbstractAlgorithm)
-        TK._foreachblock(t, N) do _, (tblock, Nblock)
+        _tk_foreachblock(t, N) do _, (tblock, Nblock)
             Nblock′ = MAK.$f!(copy_dense!(similar_dense(tblock), tblock), alg)
             # deal with the case where the output is not the same as the input
             Nblock === Nblock′ || copy_blocks!(Nblock, Nblock′)
@@ -187,20 +187,34 @@ function TensorKit.Factorizations.truncate_domain!(tdst::AbstractBlockTensorMap,
     for c in blocksectors(tdst)
         I = get(inds, c, nothing)
         @assert !isnothing(I)
-        dst_block = TK._blockview(tdst, c)
+        dst_block = _tk_blockview(tdst, c)
         try
-            src_block = TK._blockview(tsrc, c)
+            src_block = _tk_blockview(tsrc, c)
             try
                 dst_dense = similar_dense(dst_block)
-                src_dense = copy_dense!(similar_dense(src_block), src_block)
-                @views dst_dense .= src_dense[:, I]
-                # deal with the case where the output is not in-place
-                dst_dense === dst_block || copy_blocks!(dst_block, dst_dense)
+                try
+                    src_dense = similar_dense(src_block)
+                    try
+                        copy_dense!(src_dense, src_block)
+                        v = view(src_dense, :, I)
+                        try
+                            dst_dense .= v
+                        finally
+                            _release_subview!(v, src_dense)
+                        end
+                    finally
+                        src_dense !== src_block && _tk_release_blockview!(src_dense)
+                    end
+                    # deal with the case where the output is not in-place
+                    dst_dense === dst_block || copy_blocks!(dst_block, dst_dense)
+                finally
+                    dst_dense !== dst_block && _tk_release_blockview!(dst_dense)
+                end
             finally
-                TK._blockview_releasable(tsrc) && TK._release_blockview!(src_block)
+                _release_blockview_for!(tsrc, src_block)
             end
         finally
-            TK._blockview_releasable(tdst) && TK._release_blockview!(dst_block)
+            _release_blockview_for!(tdst, dst_block)
         end
     end
     return tdst
@@ -209,20 +223,34 @@ function TensorKit.Factorizations.truncate_codomain!(tdst::AbstractBlockTensorMa
     for c in blocksectors(tdst)
         I = get(inds, c, nothing)
         @assert !isnothing(I)
-        dst_block = TK._blockview(tdst, c)
+        dst_block = _tk_blockview(tdst, c)
         try
-            src_block = TK._blockview(tsrc, c)
+            src_block = _tk_blockview(tsrc, c)
             try
                 dst_dense = similar_dense(dst_block)
-                src_dense = copy_dense!(similar_dense(src_block), src_block)
-                @views dst_dense .= src_dense[I, :]
-                # deal with the case where the output is not in-place
-                dst_dense === dst_block || copy_blocks!(dst_block, dst_dense)
+                try
+                    src_dense = similar_dense(src_block)
+                    try
+                        copy_dense!(src_dense, src_block)
+                        v = view(src_dense, I, :)
+                        try
+                            dst_dense .= v
+                        finally
+                            _release_subview!(v, src_dense)
+                        end
+                    finally
+                        src_dense !== src_block && _tk_release_blockview!(src_dense)
+                    end
+                    # deal with the case where the output is not in-place
+                    dst_dense === dst_block || copy_blocks!(dst_block, dst_dense)
+                finally
+                    dst_dense !== dst_block && _tk_release_blockview!(dst_dense)
+                end
             finally
-                TK._blockview_releasable(tsrc) && TK._release_blockview!(src_block)
+                _release_blockview_for!(tsrc, src_block)
             end
         finally
-            TK._blockview_releasable(tdst) && TK._release_blockview!(dst_block)
+            _release_blockview_for!(tdst, dst_block)
         end
     end
     return tdst

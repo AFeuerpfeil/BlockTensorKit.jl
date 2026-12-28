@@ -76,23 +76,6 @@ end
         eltype(B) <: _FlatLeaf
 end
 
-@inline function _matmul_adj!(MC, MA, adjA::Bool, MB, adjB::Bool, α, β)
-    if adjA
-        if adjB
-            mul!(MC, adjoint(MA), adjoint(MB), α, β)
-        else
-            mul!(MC, adjoint(MA), MB, α, β)
-        end
-    else
-        if adjB
-            mul!(MC, MA, adjoint(MB), α, β)
-        else
-            mul!(MC, MA, MB, α, β)
-        end
-    end
-    return nothing
-end
-
 @inline function _sector_gemm!(
         c::_FlatBlock{AC, Tuple{Int, Int}},
         a::_FlatBlock{AA, Tuple{Int, Int}},
@@ -117,13 +100,13 @@ end
             try
                 _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, one(TC))
             finally
-                TK._release_blockview!(MB)
+                _tk_release_blockview!(MB)
             end
         finally
-            TK._release_blockview!(MA)
+            _tk_release_blockview!(MA)
         end
     finally
-        TK._release_blockview!(MC)
+        _tk_release_blockview!(MC)
     end
     return nothing
 end
@@ -142,54 +125,9 @@ function _sector_gemm!(
             conj(α),
         )
     end
-    @static if isdefined(TK, :_dense_block_mul!)
-        # Delegate to TensorKit._dense_block_mul! so GPU backends (TensorKitCUDAExt)
-        # automatically accelerate symmetric BlockTensorMap / SparseBlockTensorMap GEMMs.
-        return TK._dense_block_mul!(
-            c.data, c.bs, a.data, a.bs, a.adj, b.data, b.bs, b.adj, α, one(TC)
-        )
-    else
-        pC = pairs(c.bs)
-        pA = pairs(a.bs)
-        pB = pairs(b.bs)
-        nextC = iterate(pC)
-        nextA = iterate(pA)
-        nextB = iterate(pB)
-        β = one(TC)
-        @inbounds while !isnothing(nextC) && !isnothing(nextA) && !isnothing(nextB)
-            (cC, (szC, rC)), stateC = nextC
-            (cA, (szA, rA)), stateA = nextA
-            (cB, (szB, rB)), stateB = nextB
-            if cA == cC && cB == cC
-                MC = TK._make_block_mat(c.data, rC, szC)
-                try
-                    MA = TK._make_block_mat(a.data, rA, szA)
-                    try
-                        MB = TK._make_block_mat(b.data, rB, szB)
-                        try
-                            _matmul_adj!(MC, MA, a.adj, MB, b.adj, α, β)
-                        finally
-                            TK._release_blockview!(MB)
-                        end
-                    finally
-                        TK._release_blockview!(MA)
-                    end
-                finally
-                    TK._release_blockview!(MC)
-                end
-                nextA = iterate(pA, stateA)
-                nextB = iterate(pB, stateB)
-                nextC = iterate(pC, stateC)
-            elseif cA < cC
-                nextA = iterate(pA, stateA)
-            elseif cB < cC
-                nextB = iterate(pB, stateB)
-            else
-                nextC = iterate(pC, stateC)
-            end
-        end
-        return nothing
-    end
+    return _tk_dense_block_mul!(
+        c.data, c.bs, a.data, a.bs, a.adj, b.data, b.bs, b.adj, α, one(TC)
+    )
 end
 
 @inline function _mat_dims(t::AbstractBlockTensorMap)
@@ -380,11 +318,21 @@ function _flat_block_mul!(
         A::AbstractBlockTensorMap, adjA::Bool,
         B::AbstractBlockTensorMap, adjB::Bool,
         α_raw::Number,
+        allocator = nothing,
     )
     (nonzero_length(A) == 0 || nonzero_length(B) == 0 || length(C) == 0) && return C
     TC = scalartype(C)
     α = α_raw isa One ? one(TC) : (α_raw isa Zero ? zero(TC) : convert(TC, α_raw))
     if C isa BlockTensorMap && A isa BlockTensorMap && B isa BlockTensorMap
+        if length(C) == 1 && length(A) == 1 && length(B) == 1
+            _sector_gemm!(
+                _flatblock(@inbounds(parent(C)[1]), false),
+                _flatblock(@inbounds(parent(A)[1]), adjA),
+                _flatblock(@inbounds(parent(B)[1]), adjB),
+                α,
+            )
+            return C
+        end
         flatC = _pack_flat_dense(C, false)
         flatA = _pack_flat_dense(A, adjA)
         flatB = _pack_flat_dense(B, adjB)
@@ -407,7 +355,7 @@ function _flat_block_mul!(
     cblk1 = if haskey(C, IC1)
         C[IC1]
     else
-        b = zerovector!(newblock(C, IC1))
+        b = zerovector!(newblock(C, IC1, allocator))
         C[IC1] = b
         b
     end
@@ -421,7 +369,7 @@ function _flat_block_mul!(
         cblk = if haskey(C, IC)
             C[IC]
         else
-            b = zerovector!(newblock(C, IC))
+            b = zerovector!(newblock(C, IC, allocator))
             C[IC] = b
             b
         end
@@ -442,6 +390,7 @@ end
         A::AbstractBlockTensorMap, adjA::Bool,
         B::AbstractBlockTensorMap, adjB::Bool,
         α::Number,
+        allocator = nothing,
     )
     (nonzero_length(A) == 0 || nonzero_length(B) == 0) && return C
     codA = adjA ? domainind(A) : codomainind(A)
@@ -477,7 +426,7 @@ end
                     IBo = CartesianIndex(TT.getindices(IB.I, domB))
                     vB = adjB ? adjoint(B[IB]) : B[IB]
                     IC = CartesianIndex(IAo, IBo)
-                    increasemulindex!(C, vA, vB, α, One(), IC)
+                    increasemulindex!(C, vA, vB, α, One(), IC, allocator)
                 end
             end
             iA = jA + 1
@@ -496,6 +445,7 @@ function _block_mul!(
         A::AbstractBlockTensorMap, adjA::Bool,
         B::AbstractBlockTensorMap, adjB::Bool,
         α::Number, β::Number,
+        allocator = nothing,
     )
     VA = adjA ? adjoint(space(A)) : space(A)
     VB = adjB ? adjoint(space(B)) : space(B)
@@ -510,9 +460,9 @@ function _block_mul!(
 
     α′ = _norm_alpha(scalartype(C), α)
     if _can_flat_mul(C, A, B, α′)
-        return _flat_block_mul!(C, A, adjA, B, adjB, α′)
+        return _flat_block_mul!(C, A, adjA, B, adjB, α′, allocator)
     end
-    return _generic_block_mul!(C, A, adjA, B, adjB, α′)
+    return _generic_block_mul!(C, A, adjA, B, adjB, α′, allocator)
 end
 
 function LinearAlgebra.mul!(
@@ -524,12 +474,12 @@ end
 
 @noinline function increasemulindex!(
         C::AbstractBlockTensorMap, A::AbstractTensorMap, B::AbstractTensorMap,
-        α::Number, β::Number, I,
+        α::Number, β::Number, I, allocator = nothing,
     )
     return if haskey(C, I)
         C[I] = _mul!!(C[I], A, B, α, β)
     elseif istemp(C)
-        C[I] = _mul!!(newblock(C, I), A, B, α, Zero())
+        C[I] = _mul!!(newblock(C, I, allocator), A, B, α, Zero())
     else
         C[I] = _mul!!(nothing, A, B, α, β)
     end
@@ -638,11 +588,11 @@ function LinearAlgebra.isposdef!(t::AbstractBlockTensorMap)
         throw(SpaceMismatch("`isposdef` requires domain and codomain to be the same"))
     InnerProductStyle(spacetype(t)) === EuclideanInnerProduct() || return false
     for c in blocksectors(t)
-        b = TK._blockview(t, c)
+        b = _tk_blockview(t, c)
         try
             isposdef!(b) || return false
         finally
-            TK._blockview_releasable(t) && TK._release_blockview!(b)
+            _release_blockview_for!(t, b)
         end
     end
     return true
@@ -650,7 +600,7 @@ end
 
 function LinearAlgebra.lmul!(D::DiagonalTensorMap, t::AbstractBlockTensorMap)
     domain(D) == codomain(t) || throw(SpaceMismatch())
-    TK._foreachblock(t, D) do _, (tblock, Dblock)
+    _tk_foreachblock(t, D) do _, (tblock, Dblock)
         tblock′ = lmul!(Dblock, copy_dense!(similar_dense(tblock), tblock))
         tblock === tblock′ || copy_blocks!(tblock, tblock′)
         return nothing
@@ -660,7 +610,7 @@ end
 
 function LinearAlgebra.rmul!(t::AbstractBlockTensorMap, D::DiagonalTensorMap)
     codomain(D) == domain(t) || throw(SpaceMismatch())
-    TK._foreachblock(t, D) do _, (tblock, Dblock)
+    _tk_foreachblock(t, D) do _, (tblock, Dblock)
         tblock′ = rmul!(copy_dense!(similar_dense(tblock), tblock), Dblock)
         tblock === tblock′ || copy_blocks!(tblock, tblock′)
         return nothing

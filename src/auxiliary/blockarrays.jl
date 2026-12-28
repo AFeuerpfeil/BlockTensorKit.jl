@@ -16,12 +16,7 @@ function copy_dense!(Adense, A::AbstractBlockMatrix)
         try
             copy!(v, a)
         finally
-            if v isa SubArray
-                p = parent(v)
-                p !== Adense && TK._release_blockview!(p)
-            elseif v !== Adense
-                TK._release_blockview!(v)
-            end
+            _release_subview!(v, Adense)
         end
     end
     return Adense
@@ -37,12 +32,7 @@ function copy_blocks!(A::BlockMatrix, Adense)
         try
             copy!(a, v)
         finally
-            if v isa SubArray
-                p = parent(v)
-                p !== Adense && TK._release_blockview!(p)
-            elseif v !== Adense
-                TK._release_blockview!(v)
-            end
+            _release_subview!(v, Adense)
         end
     end
     return A
@@ -68,12 +58,7 @@ function MAK.one!(A::BlockMatrix)
         try
             v .= one(eltype(a))
         finally
-            if v isa SubArray
-                p = parent(v)
-                p !== a && TK._release_blockview!(p)
-            elseif v !== a
-                TK._release_blockview!(v)
-            end
+            _release_subview!(v, a)
         end
     end
     return A

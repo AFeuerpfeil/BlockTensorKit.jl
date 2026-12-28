@@ -37,6 +37,7 @@ import TensorOperations as TO
 import TupleTools as TT
 import MatrixAlgebraKit as MAK
 
+include("auxiliary/tk_compat.jl")
 include("auxiliary/blockarrays.jl")
 include("auxiliary/sliceindices.jl")
 
