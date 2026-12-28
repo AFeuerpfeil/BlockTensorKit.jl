@@ -4,7 +4,9 @@
 # normalization). When running against upstream/registry TensorKit, each helper falls back
 # to the public upstream API or a no-op so BlockTensorKit loads and passes tests cleanly.
 
-@static if isdefined(TK, :_release_blockview!)
+@static if isdefined(TK, :release_blockview!)
+    @inline _tk_release_blockview!(b) = TK.release_blockview!(b)
+elseif isdefined(TK, :_release_blockview!)
     @inline _tk_release_blockview!(b) = TK._release_blockview!(b)
 else
     @inline _tk_release_blockview!(::Any) = nothing
@@ -16,7 +18,9 @@ else
     @inline _tk_has_releasable_storage(::Any) = false
 end
 
-@static if isdefined(TK, :_blockview_releasable)
+@static if isdefined(TK, :blockview_releasable)
+    @inline _tk_blockview_releasable(t) = TK.blockview_releasable(t)
+elseif isdefined(TK, :_blockview_releasable)
     @inline _tk_blockview_releasable(t) = TK._blockview_releasable(t)
 else
     @inline _tk_blockview_releasable(::Any) = false
@@ -29,7 +33,9 @@ else
         reshape(view(data, r), sz)
 end
 
-@static if isdefined(TK, :_blockview)
+@static if isdefined(TK, :blockview)
+    @inline _tk_blockview(t, c::Sector) = TK.blockview(t, c)
+elseif isdefined(TK, :_blockview)
     @inline _tk_blockview(t, c::Sector) = TK._blockview(t, c)
 else
     @inline _tk_blockview(t, c::Sector) = block(t, c)
@@ -63,7 +69,10 @@ end
     end
 end
 
-@static if isdefined(TK, :_foreachblock)
+@static if isdefined(TK, :foreachblockview)
+    @inline _tk_foreachblock(f, ts...; scheduler = nothing) =
+        TK.foreachblockview(f, ts...; scheduler = scheduler)
+elseif isdefined(TK, :_foreachblock)
     @inline _tk_foreachblock(f, ts...; scheduler = nothing) =
         TK._foreachblock(f, ts...; scheduler = scheduler)
 else

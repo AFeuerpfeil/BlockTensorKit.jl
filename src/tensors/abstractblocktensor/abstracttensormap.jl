@@ -218,14 +218,26 @@ function _blockview_impl(t::AbstractBlockTensorMap, c::Sector)
     return mortar(allblocks, rowdims, coldims)
 end
 
-@static if isdefined(TK, :_blockview_releasable)
+@static if isdefined(TK, :blockview_releasable)
+    @inline function TK.blockview_releasable(t::AbstractBlockTensorMap)
+        _blockview_releasable_eltype(eltype(t)) && return true
+        return any(_leaf_releasable, nonzero_values(t))
+    end
+elseif isdefined(TK, :_blockview_releasable)
     @inline function TK._blockview_releasable(t::AbstractBlockTensorMap)
         _blockview_releasable_eltype(eltype(t)) && return true
         return any(_leaf_releasable, nonzero_values(t))
     end
 end
 
-@static if isdefined(TK, :_release_blockview!)
+@static if isdefined(TK, :release_blockview!)
+    function TK.release_blockview!(b::BlockMatrix)
+        for blk in b.blocks
+            _tk_release_blockview!(blk)
+        end
+        return nothing
+    end
+elseif isdefined(TK, :_release_blockview!)
     function TK._release_blockview!(b::BlockMatrix)
         for blk in b.blocks
             _tk_release_blockview!(blk)
@@ -234,11 +246,35 @@ end
     end
 end
 
-@static if isdefined(TK, :_blockview)
+@static if isdefined(TK, :blockview)
+    TK.blockview(t::AbstractBlockTensorMap, c::Sector) = _blockview_impl(t, c)
+elseif isdefined(TK, :_blockview)
     TK._blockview(t::AbstractBlockTensorMap, c::Sector) = _blockview_impl(t, c)
 end
 
-@static if isdefined(TK, :_foreachblock)
+@static if isdefined(TK, :foreachblockview)
+    function TK.foreachblockview(
+            f, t::AbstractBlockTensorMap, ts::Vararg{Any, N}; scheduler = nothing
+        ) where {N}
+        tensors = (t, ts...)
+        allsectors = union(map(blocksectors, tensors)...)
+        for c in allsectors
+            _with_tk_blockviews(f, c, (), t, ts...)
+        end
+        return nothing
+    end
+    function TK.foreachblockview(f, t::AbstractBlockTensorMap; scheduler = nothing)
+        for c in blocksectors(t)
+            b = _tk_blockview(t, c)
+            try
+                f(c, (b,))
+            finally
+                _release_blockview_for!(t, b)
+            end
+        end
+        return nothing
+    end
+elseif isdefined(TK, :_foreachblock)
     function TK._foreachblock(
             f, t::AbstractBlockTensorMap, ts::Vararg{Any, N}; scheduler = nothing
         ) where {N}
