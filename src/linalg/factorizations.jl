@@ -37,6 +37,46 @@ end
     return _release_factor_tuple!(Base.tail(bs), (prev..., t))
 end
 
+@inline _copy_blocks_tuple!(::Tuple{}, ::Tuple{}) = nothing
+@inline function _copy_blocks_tuple!(outs::Tuple, targets::Tuple)
+    b′ = first(outs)
+    b = first(targets)
+    b === b′ || copy_blocks!(b, b′)
+    return _copy_blocks_tuple!(Base.tail(outs), Base.tail(targets))
+end
+
+@noinline function _copy_and_release_factors!(outs, targets, dense, keep)
+    try
+        _copy_blocks_tuple!(outs, targets)
+    finally
+        prev = isempty(keep) ? (_unwrap_release_target(dense),) :
+            (_unwrap_release_target(dense), only(keep))
+        _release_factor_tuple!(outs, prev)
+    end
+    return nothing
+end
+
+@noinline function _with_dense_factorization(
+        op, tblock, targets, alg, ::Val{inplace},
+    ) where {inplace}
+    dense = similar_dense(tblock)
+    try
+        if inplace
+            Nblock = only(targets)
+            Nblock′ = op(copy_dense!(dense, tblock), Nblock, alg)
+            Nblock === Nblock′ || _copy_and_release_factors!(
+                (Nblock′,), targets, dense, (_unwrap_release_target(Nblock),),
+            )
+        else
+            outs = op(copy_dense!(dense, tblock), alg)
+            _copy_and_release_factors!(outs isa Tuple ? outs : (outs,), targets, dense, ())
+        end
+    finally
+        dense !== tblock && _tk_release_blockview!(dense)
+    end
+    return nothing
+end
+
 for f! in (
         :qr_compact!, :qr_full!, :lq_compact!, :lq_full!,
         :eig_full!, :eigh_full!, :svd_compact!, :svd_full!,
@@ -44,21 +84,7 @@ for f! in (
     )
     @eval function MAK.$f!(t::AbstractBlockTensorMap, F, alg::AbstractAlgorithm)
         _tk_foreachblock(t, F...) do _, (tblock, Fblocks...)
-            dense = similar_dense(tblock)
-            try
-                Fblocks′ = MAK.$f!(copy_dense!(dense, tblock), alg)
-                try
-                    # deal with the case where the output is not in-place
-                    for (b′, b) in zip(Fblocks′, Fblocks)
-                        b === b′ || copy_blocks!(b, b′)
-                    end
-                finally
-                    _release_factor_tuple!(Fblocks′, (_unwrap_release_target(dense),))
-                end
-            finally
-                dense !== tblock && _tk_release_blockview!(dense)
-            end
-            return nothing
+            _with_dense_factorization(MAK.$f!, tblock, Fblocks, alg, Val(false))
         end
         return F
     end
@@ -71,19 +97,7 @@ for f! in (
     )
     @eval function MAK.$f!(t::AbstractBlockTensorMap, N, alg::AbstractAlgorithm)
         _tk_foreachblock(t, N) do _, (tblock, Nblock)
-            dense = similar_dense(tblock)
-            try
-                Nblock′ = MAK.$f!(copy_dense!(dense, tblock), alg)
-                try
-                    # deal with the case where the output is not the same as the input
-                    Nblock === Nblock′ || copy_blocks!(Nblock, Nblock′)
-                finally
-                    _release_factor_tuple!((Nblock′,), (_unwrap_release_target(dense),))
-                end
-            finally
-                dense !== tblock && _tk_release_blockview!(dense)
-            end
-            return nothing
+            _with_dense_factorization(MAK.$f!, tblock, (Nblock,), alg, Val(false))
         end
         return N
     end
@@ -93,23 +107,7 @@ end
 for f! in (:svd_vals!, :eig_vals!, :eigh_vals!)
     @eval function MAK.$f!(t::AbstractBlockTensorMap, N, alg::AbstractAlgorithm)
         _tk_foreachblock(t, N) do _, (tblock, Nblock)
-            dense = similar_dense(tblock)
-            try
-                Nblock′ = MAK.$f!(copy_dense!(dense, tblock), Nblock, alg)
-                if Nblock !== Nblock′
-                    try
-                        copy_blocks!(Nblock, Nblock′)
-                    finally
-                        _release_factor_tuple!(
-                            (Nblock′,),
-                            (_unwrap_release_target(dense), _unwrap_release_target(Nblock)),
-                        )
-                    end
-                end
-            finally
-                dense !== tblock && _tk_release_blockview!(dense)
-            end
-            return nothing
+            _with_dense_factorization(MAK.$f!, tblock, (Nblock,), alg, Val(true))
         end
         return N
     end
