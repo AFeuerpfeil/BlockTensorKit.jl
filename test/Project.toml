@@ -19,7 +19,7 @@ VectorInterface = "409d34a3-91d5-4945-b6ec-7529ddf182d8"
 
 [sources]
 BlockTensorKit = {path = ".."}
-TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "b0fe20076a5b91ffa720cc3fc79f5dc3be4dd9a2"}
+TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "6cc3d3e2a67a75a52a79ba2e644e12df7bafd642"}
 
 [compat]
 Adapt = "4"

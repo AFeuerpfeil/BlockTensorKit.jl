@@ -1414,7 +1414,6 @@ end
     end
 
     @testset "trace_permute! entry point (7-arg, 8-arg, TrackingAllocator, istemp)" begin
-        using InteractiveUtils: which
         backend = TensorOperations.DefaultBackend()
         def_alloc = TensorOperations.DefaultAllocator()
         V1c, V2c, V3c, V4c = SumSpace(ℂ^2, ℂ^1), SumSpace(ℂ^1, ℂ^2), SumSpace(ℂ^2, ℂ^3), SumSpace(ℂ^1, ℂ^2)

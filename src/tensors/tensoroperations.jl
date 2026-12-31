@@ -638,6 +638,7 @@ for (TC, TA) in Iterators.product(
     end
 end
 
+# Custom-allocator temporaries need the 8-arg form so `allocator` reaches `_block_tensortrace!`.
 function TK.trace_permute!(
         tdst::AbstractBlockTensorMap,
         tsrc::AbstractBlockTensorMap,

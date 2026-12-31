@@ -20,7 +20,7 @@ using TensorKit: OneOrNoneIterator, HomSpace, SectorDict, AdjointTensorMap,
 using VectorInterface
 using TensorOperations
 using TensorOperations: dimcheck_tensoradd, dimcheck_tensorcontract, dimcheck_tensortrace,
-    argcheck_tensoradd, argcheck_tensorcontract, argcheck_tensortrace, AbstractBackend
+    argcheck_tensoradd, argcheck_tensorcontract, argcheck_tensortrace
 using LinearAlgebra
 using Strided
 using BlockArrays
