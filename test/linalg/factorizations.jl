@@ -583,17 +583,28 @@ end
     @test TensorMap(rmul!(tcr, Du_r)) ≈ tcr0 * Du_r_dense
 
     # JLVector (GPUArrays) in-place diagonal scaling without scalar indexing
+    prev_scalar_tls = get(task_local_storage(), :ScalarIndexing, nothing)
+    prev_scalar_req = JLArrays.GPUArraysCore.requested_scalar_indexing[]
     JLArrays.allowscalar(false)
-    Du_j = adapt(JLVector{Float64}, Du_r)
-    for tl_cpu in (randn(Float64, Vu1 ← Vu2), sprand(Float64, Vu1 ← Vu2, 0.5), randn(Float64, Vu2 ← Vu1)')
-        tl_j = adapt(JLVector{Float64}, tl_cpu)
-        tl_j_ref = lmul!(Du_r, adapt(Vector{Float64}, tl_j))
-        @test adapt(Vector{Float64}, lmul!(Du_j, tl_j)) ≈ tl_j_ref
-    end
-    for tr_cpu in (randn(Float64, Vu2 ← Vu1), sprand(Float64, Vu2 ← Vu1, 0.5), randn(Float64, Vu1 ← Vu2)')
-        tr_j = adapt(JLVector{Float64}, tr_cpu)
-        tr_j_ref = rmul!(adapt(Vector{Float64}, tr_j), Du_r)
-        @test adapt(Vector{Float64}, rmul!(tr_j, Du_j)) ≈ tr_j_ref
+    try
+        Du_j = adapt(JLVector{Float64}, Du_r)
+        for tl_cpu in (randn(Float64, Vu1 ← Vu2), sprand(Float64, Vu1 ← Vu2, 0.5), randn(Float64, Vu2 ← Vu1)')
+            tl_j = adapt(JLVector{Float64}, tl_cpu)
+            tl_j_ref = lmul!(Du_r, adapt(Vector{Float64}, tl_j))
+            @test adapt(Vector{Float64}, lmul!(Du_j, tl_j)) ≈ tl_j_ref
+        end
+        for tr_cpu in (randn(Float64, Vu2 ← Vu1), sprand(Float64, Vu2 ← Vu1, 0.5), randn(Float64, Vu1 ← Vu2)')
+            tr_j = adapt(JLVector{Float64}, tr_cpu)
+            tr_j_ref = rmul!(adapt(Vector{Float64}, tr_j), Du_r)
+            @test adapt(Vector{Float64}, rmul!(tr_j, Du_j)) ≈ tr_j_ref
+        end
+    finally
+        if prev_scalar_tls === nothing
+            delete!(task_local_storage(), :ScalarIndexing)
+        else
+            task_local_storage(:ScalarIndexing, prev_scalar_tls)
+        end
+        JLArrays.GPUArraysCore.requested_scalar_indexing[] = prev_scalar_req
     end
 end
 
