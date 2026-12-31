@@ -496,14 +496,21 @@ function TO.tensorfree!(::SparseBlockTensorMap{<:_HostArrayTM}, ::TO.DefaultAllo
 end
 
 # Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion.
-@inline function _set_newblock!(f, t, I, allocator)
+Base.@propagate_inbounds function _set_newblock_val!(f, t, I, allocator)
     b = newblock(t, I, allocator)
-    try
-        t[I] = f(b)
+    v = try
+        v = f(b)
+        t[I] = v
+        v
     catch
         istemp(t) && TO.tensorfree!(b, allocator)
         rethrow()
     end
+    return v
+end
+
+Base.@propagate_inbounds function _set_newblock!(f, t, I, allocator)
+    _set_newblock_val!(f, t, I, allocator)
     return t
 end
 

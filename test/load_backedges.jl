@@ -25,6 +25,8 @@ using BlockTensorKit
         BlockTensorKit._block_contract!,
         BlockTensorKit._norm_alpha,
         BlockTensorKit._norm_beta,
+        BlockTensorKit._set_newblock!,
+        BlockTensorKit._set_newblock_val!,
     )
 
     for f in untyped_single_method_helpers

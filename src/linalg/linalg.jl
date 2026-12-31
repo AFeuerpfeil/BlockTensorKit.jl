@@ -322,9 +322,7 @@ function _flat_block_mul!(C, A, adjA, B, adjB, α_raw, allocator = nothing)
     cblk1 = if haskey(C, IC1)
         C[IC1]
     else
-        b = zerovector!(newblock(C, IC1, allocator))
-        C[IC1] = b
-        b
+        _set_newblock_val!(zerovector!, C, IC1, allocator)
     end
     fb1 = _flatblock(cblk1, false)
     flatC = Dict{Int, typeof(fb1)}()
@@ -336,9 +334,7 @@ function _flat_block_mul!(C, A, adjA, B, adjB, α_raw, allocator = nothing)
         cblk = if haskey(C, IC)
             C[IC]
         else
-            b = zerovector!(newblock(C, IC, allocator))
-            C[IC] = b
-            b
+            _set_newblock_val!(zerovector!, C, IC, allocator)
         end
         flatC[lin] = _flatblock(cblk, false)
     end

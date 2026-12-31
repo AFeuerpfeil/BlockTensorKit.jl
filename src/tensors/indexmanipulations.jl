@@ -66,7 +66,8 @@ end
             )
         else
             _set_newblock!(tdst, I′, allocator) do b
-                _braid_block!(b, v, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator)
+                # `@inbounds` doesn't reach into this closure
+                @inbounds _braid_block!(b, v, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator)
             end
         end
     end
