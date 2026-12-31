@@ -552,6 +552,44 @@ end
     BlockTensorKit.copy_blocks!(block(t, c), d .* 3)
     BlockTensorKit.copy_blocks!(block(tg, c), JLArray(d .* 3))
     @test adapt(Vector{Float64}, tg) ≈ t
+
+    # U1Space multi-sector, ComplexF64, sparse, adjoint-leaf, mixed real/complex, empty-sector-block, and JLVector
+    Vu1 = SumSpace(U1Space(-1 => 2, 0 => 3, 1 => 2), U1Space(0 => 2, 1 => 1))
+    Vu2 = SumSpace(U1Space(-1 => 1, 0 => 2), U1Space(0 => 1, 1 => 2, 2 => 1))
+    Vu1_flat = U1Space(-1 => 2, 0 => 5, 1 => 3)
+    for T in (Float64, ComplexF64)
+        Du = DiagonalTensorMap(randn(T, reduceddim(Vu1)), Vu1)
+        Du_dense = DiagonalTensorMap(copy(Du.data), Vu1_flat)
+        for tl in (randn(T, Vu1 ← Vu2), sprand(T, Vu1 ← Vu2, 0.5), randn(T, Vu2 ← Vu1)')
+            tl0 = TensorMap(tl)
+            res = lmul!(Du, tl)
+            @test res === tl
+            @test TensorMap(res) ≈ Du_dense * tl0
+        end
+        for tr in (randn(T, Vu2 ← Vu1), sprand(T, Vu2 ← Vu1, 0.5), randn(T, Vu1 ← Vu2)')
+            tr0 = TensorMap(tr)
+            res = rmul!(tr, Du)
+            @test res === tr
+            @test TensorMap(res) ≈ tr0 * Du_dense
+        end
+    end
+    Du_r = DiagonalTensorMap(randn(Float64, reduceddim(Vu1)), Vu1)
+    Du_r_dense = DiagonalTensorMap(copy(Du_r.data), Vu1_flat)
+    tc = randn(ComplexF64, Vu1 ← Vu2)
+    tc0 = TensorMap(tc)
+    @test TensorMap(lmul!(Du_r, tc)) ≈ Du_r_dense * tc0
+    tcr = randn(ComplexF64, Vu2 ← Vu1)
+    tcr0 = TensorMap(tcr)
+    @test TensorMap(rmul!(tcr, Du_r)) ≈ tcr0 * Du_r_dense
+
+    # JLVector (GPUArrays) in-place diagonal scaling without scalar indexing
+    Du_j = adapt(JLVector{Float64}, Du_r)
+    tl_j = adapt(JLVector{Float64}, randn(Float64, Vu1 ← Vu2))
+    tl_j_ref = lmul!(Du_r, adapt(Vector{Float64}, tl_j))
+    @test adapt(Vector{Float64}, lmul!(Du_j, tl_j)) ≈ tl_j_ref
+    tr_j = adapt(JLVector{Float64}, randn(Float64, Vu2 ← Vu1))
+    tr_j_ref = rmul!(adapt(Vector{Float64}, tr_j), Du_r)
+    @test adapt(Vector{Float64}, rmul!(tr_j, Du_j)) ≈ tr_j_ref
 end
 
 struct _TestNonReleasableTM{T, S <: IndexSpace, I <: Sector, M <: AbstractMatrix{T}} <: AbstractTensorMap{T, S, 1, 1}
@@ -833,5 +871,186 @@ end
 
         Dc, Vc = eig_full(A)
         @test A * Vc ≈ Vc * Dc
+
+        # *_vals! write directly into preallocated SectorVector
+        for t in (randn(T, Vu1 ← Vu2), sprand(T, Vu1 ← Vu2, 0.7))
+            sv = svd_vals(t)
+            sv_ref = svd_vals(TensorMap(t))
+            @test all(c -> sv[c] ≈ sv_ref[c], blocksectors(t))
+        end
+        ev = eigh_vals(H)
+        ev_ref = eigh_vals(TensorMap(H))
+        @test all(c -> sort(ev[c]) ≈ sort(ev_ref[c]), blocksectors(H))
+        gv = eig_vals(A)
+        gv_ref = eig_vals(TensorMap(A))
+        @test all(
+            c -> sort(gv[c]; by = x -> (real(x), imag(x))) ≈
+                sort(gv_ref[c]; by = x -> (real(x), imag(x))),
+            blocksectors(A),
+        )
+    end
+end
+
+@static if _HAS_TK_BLOCKVIEW
+    const _MAK = BlockTensorKit.MAK
+    struct _TestFactAlg <: _MAK.AbstractAlgorithm end
+    struct _TestFactAllocAlg <: _MAK.AbstractAlgorithm end
+
+    function _MAK.qr_compact!(A::_TestTruncMat{T}, ::_TestFactAlg) where {T}
+        out2 = _TestTruncMat(copy(A.data), :dense_tmp)
+        return (A, out2) # first output aliases `dense`
+    end
+    function _MAK.project_hermitian!(A::_TestTruncMat, ::_TestFactAlg)
+        return A # returns `dense` directly
+    end
+    function _MAK.project_isometric!(A::_TestTruncMat, ::_TestFactAlg)
+        return _TestTruncMat(copy(A.data), :dense_tmp) # returns distinct buffer
+    end
+    function _MAK.svd_vals!(A::_TestTruncMat, out::AbstractVector, ::_TestFactAlg)
+        copyto!(out, view(A.data, 1:length(out)))
+        return out # in-place into preallocated SectorVector block
+    end
+    const _VALS_ALLOC_FREED = Ref(0)
+    function _MAK.svd_vals!(A::_TestTruncMat{T}, out::AbstractVector, ::_TestFactAllocAlg) where {T}
+        return _TestTrackedVec(copy(A.data[1:length(out)]), _VALS_ALLOC_FREED) # distinct output
+    end
+    function TensorKit._release_blockview!(v::_TestTrackedVec)
+        v.freed[] += 1
+        return nothing
+    end
+    function _MAK.is_left_isometric(A::_TestTruncMat; kwargs...)
+        return true
+    end
+    function _MAK.is_right_isometric(A::_TestTruncMat; kwargs...)
+        return true
+    end
+
+    # Tracked DenseVectors for verifying DiagonalTensorMap lmul!/rmul! view release
+    struct _TestTrackedDenseVec{T} <: DenseVector{T}
+        data::Vector{T}
+        freed::Base.RefValue{Int}
+    end
+    Base.size(v::_TestTrackedDenseVec) = size(v.data)
+    Base.getindex(v::_TestTrackedDenseVec, i::Int) = v.data[i]
+    Base.setindex!(v::_TestTrackedDenseVec, x, i::Int) = (v.data[i] = x)
+    function TensorKit._release_blockview!(v::_TestTrackedDenseVec)
+        v.freed[] += 1
+        return nothing
+    end
+    @static if isdefined(TensorKit, :_has_releasable_storage)
+        TensorKit._has_releasable_storage(::_TestTrackedDenseVec) = true
+    end
+
+    struct _TestDerivedVec{T} <: DenseVector{T}
+        data::Vector{T}
+        freed::Base.RefValue{Int}
+        derived_freed::Base.RefValue{Int}
+    end
+    Base.size(v::_TestDerivedVec) = size(v.data)
+    Base.getindex(v::_TestDerivedVec, i::Int) = v.data[i]
+    Base.setindex!(v::_TestDerivedVec, x, i::Int) = (v.data[i] = x)
+    Base.view(v::_TestDerivedVec{T}, r::UnitRange{Int}) where {T} =
+        _TestDerivedVec{T}(collect(view(v.data, r)), v.derived_freed, v.derived_freed)
+    function TensorKit._release_blockview!(v::_TestDerivedVec)
+        v.freed[] += 1
+        return nothing
+    end
+    @static if isdefined(TensorKit, :_has_releasable_storage)
+        TensorKit._has_releasable_storage(::_TestDerivedVec) = true
+    end
+
+    @testset "Factorization temp release and double-free guard" begin
+        f_d = Ref(0)
+        f_1 = Ref(0)
+        f_2 = Ref(0)
+        md = _TestTrackedMat(zeros(2, 2), f_d, :d)
+        m1 = _TestTrackedMat(zeros(2, 2), f_1, :m1)
+        m2 = _TestTrackedMat(zeros(2, 2), f_2, :m2)
+        BlockTensorKit._release_factor_tuple!((m1, m2), (md,))
+        @test (f_d[], f_1[], f_2[]) == (0, 1, 1)
+        BlockTensorKit._release_factor_tuple!((md, m1', transpose(md), SubArray(m2, (:, :))), (md,))
+        @test (f_d[], f_1[], f_2[]) == (0, 2, 2)
+        BlockTensorKit._release_factor_tuple!((m1, m1), (md,))
+        @test f_1[] == 3
+
+        Vc = U1Space(0 => 2, 1 => 2)
+        Vs = SumSpace(Vc)
+        tm = _TestTruncTM(
+            Vc ← Vc,
+            TensorKit.SectorDict(U1Irrep(0) => randn(2, 2), U1Irrep(1) => randn(2, 2)),
+        )
+        bt = BlockTensorMap(fill(tm, 1, 1), Vs ← Vs)
+
+        # is_left_isometric / is_right_isometric release dense temp
+        blk = block(bt, U1Irrep(0))
+        _TRUNC_FREED[] = 0
+        @test _MAK.is_left_isometric(blk)
+        @test _TRUNC_FREED[] == 1
+        _TRUNC_FREED[] = 0
+        @test _MAK.is_right_isometric(blk)
+        @test _TRUNC_FREED[] == 1
+
+        # Tuple factorization with one output aliasing `dense` and one distinct
+        Q = BlockTensorMap(
+            fill(_TestTruncTM(Vc ← Vc, TensorKit.SectorDict(U1Irrep(0) => zeros(2, 2), U1Irrep(1) => zeros(2, 2))), 1, 1),
+            Vs ← Vs,
+        )
+        R = BlockTensorMap(
+            fill(_TestTruncTM(Vc ← Vc, TensorKit.SectorDict(U1Irrep(0) => zeros(2, 2), U1Irrep(1) => zeros(2, 2))), 1, 1),
+            Vs ← Vs,
+        )
+        _TRUNC_FREED[] = 0
+        _MAK.qr_compact!(bt, (Q, R), _TestFactAlg())
+        @test _TRUNC_FREED[] == 4 # 2 sectors * (dense + out2), no double-free of dense
+
+        # Single output returning `dense` directly vs distinct buffer
+        _TRUNC_FREED[] = 0
+        _MAK.project_hermitian!(bt, Q, _TestFactAlg())
+        @test _TRUNC_FREED[] == 2 # 2 sectors * dense only
+        _TRUNC_FREED[] = 0
+        _MAK.project_isometric!(bt, Q, _TestFactAlg())
+        @test _TRUNC_FREED[] == 4 # 2 sectors * (dense + distinct out)
+
+        # *_vals! direct in-place write vs distinct fallback
+        S_freed = Ref(0)
+        sv_in = TensorKit.SectorVector{Float64, U1Irrep, _TestTrackedVec{Float64}}(
+            _TestTrackedVec(zeros(4), S_freed),
+            TensorKit.diagonalblockstructure(Vc ← Vc),
+        )
+        _TRUNC_FREED[] = 0
+        _VALS_ALLOC_FREED[] = 0
+        _MAK.svd_vals!(bt, sv_in, _TestFactAlg())
+        @test _TRUNC_FREED[] == 2 # dense released per sector
+        @test _VALS_ALLOC_FREED[] == 0 # no extra output allocated/released
+        @test S_freed[] == 0 # caller's SectorVector storage untouched
+
+        _TRUNC_FREED[] = 0
+        _VALS_ALLOC_FREED[] = 0
+        _MAK.svd_vals!(bt, sv_in, _TestFactAllocAlg())
+        @test _TRUNC_FREED[] == 2
+        @test _VALS_ALLOC_FREED[] == 2 # distinct output released per sector
+        @test S_freed[] == 0
+
+        # lmul!/rmul! do not free base SubArray parent and do free derived diagonal slices
+        V2d = SumSpace(U1Space(0 => 2, 1 => 1), U1Space(0 => 1, 1 => 2))
+        base_freed = Ref(0)
+        raw_d = randn(Float64, reduceddim(V2d))
+        D_sub = DiagonalTensorMap(_TestTrackedDenseVec(copy(raw_d), base_freed), V2d)
+        tl = randn(Float64, V2d ← V2d)
+        lmul!(D_sub, tl)
+        rmul!(tl, D_sub)
+        @test base_freed[] == 0
+
+        der_base_freed = Ref(0)
+        der_freed = Ref(0)
+        D_der = DiagonalTensorMap(_TestDerivedVec(copy(raw_d), der_base_freed, der_freed), V2d)
+        tl2 = randn(Float64, V2d ← V2d)
+        lmul!(D_der, tl2)
+        @test der_base_freed[] == 0
+        @test der_freed[] >= 4 # 2 sectors * 2 non-empty block rows (+ sector views from _blockview)
+        der_freed[] = 0
+        rmul!(tl2, D_der)
+        @test der_base_freed[] == 0
+        @test der_freed[] >= 4
     end
 end

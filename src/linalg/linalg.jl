@@ -559,8 +559,24 @@ end
 function LinearAlgebra.lmul!(D::DiagonalTensorMap, t::AbstractBlockTensorMap)
     domain(D) == codomain(t) || throw(SpaceMismatch())
     _tk_foreachblock(t, D) do _, (tblock, Dblock)
-        tblock′ = lmul!(Dblock, copy_dense!(similar_dense(tblock), tblock))
-        tblock === tblock′ || copy_blocks!(tblock, tblock′)
+        rowaxis = axes(tblock, 1)
+        d = Dblock.diag
+        dbase = d isa SubArray ? parent(d) : d
+        for bi in blockaxes(tblock, 1)
+            s = rowaxis[bi]
+            isempty(s) && continue
+            dv = view(d, Int(first(s)):Int(last(s)))
+            try
+                Dbi = Diagonal(dv)
+                for bj in blockaxes(tblock, 2)
+                    a = view(tblock, bi, bj)
+                    isempty(a) && continue
+                    lmul!(Dbi, a)
+                end
+            finally
+                dv !== d && _release_subview!(dv, dbase)
+            end
+        end
         return nothing
     end
     return t
@@ -569,8 +585,24 @@ end
 function LinearAlgebra.rmul!(t::AbstractBlockTensorMap, D::DiagonalTensorMap)
     codomain(D) == domain(t) || throw(SpaceMismatch())
     _tk_foreachblock(t, D) do _, (tblock, Dblock)
-        tblock′ = rmul!(copy_dense!(similar_dense(tblock), tblock), Dblock)
-        tblock === tblock′ || copy_blocks!(tblock, tblock′)
+        colaxis = axes(tblock, 2)
+        d = Dblock.diag
+        dbase = d isa SubArray ? parent(d) : d
+        for bj in blockaxes(tblock, 2)
+            s = colaxis[bj]
+            isempty(s) && continue
+            dv = view(d, Int(first(s)):Int(last(s)))
+            try
+                Dbj = Diagonal(dv)
+                for bi in blockaxes(tblock, 1)
+                    a = view(tblock, bi, bj)
+                    isempty(a) && continue
+                    rmul!(a, Dbj)
+                end
+            finally
+                dv !== d && _release_subview!(dv, dbase)
+            end
+        end
         return nothing
     end
     return t

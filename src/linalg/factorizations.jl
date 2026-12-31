@@ -18,6 +18,25 @@ for f in
         MAK.default_algorithm($f!, eltype(T); kwargs...)
 end
 
+# Untyped helpers avoid Julia 1.13+ MethodTable backedges while deduplicating wrapped releases.
+@inline function _unwrap_release_target(b)
+    b isa Union{LinearAlgebra.Adjoint, LinearAlgebra.Transpose} &&
+        return _unwrap_release_target(parent(b))
+    b isa LinearAlgebra.Diagonal && return _unwrap_release_target(b.diag)
+    b isa SubArray && return _unwrap_release_target(parent(b))
+    return b
+end
+
+@inline _is_in_tuple(t, ::Tuple{}) = false
+@inline _is_in_tuple(t, prev::Tuple) = t === first(prev) || _is_in_tuple(t, Base.tail(prev))
+
+@inline _release_factor_tuple!(::Tuple{}, prev) = nothing
+@inline function _release_factor_tuple!(bs::Tuple, prev)
+    t = _unwrap_release_target(first(bs))
+    _is_in_tuple(t, prev) || _tk_release_blockview!(t)
+    return _release_factor_tuple!(Base.tail(bs), (prev..., t))
+end
+
 for f! in (
         :qr_compact!, :qr_full!, :lq_compact!, :lq_full!,
         :eig_full!, :eigh_full!, :svd_compact!, :svd_full!,
@@ -25,10 +44,19 @@ for f! in (
     )
     @eval function MAK.$f!(t::AbstractBlockTensorMap, F, alg::AbstractAlgorithm)
         _tk_foreachblock(t, F...) do _, (tblock, Fblocks...)
-            Fblocks′ = MAK.$f!(copy_dense!(similar_dense(tblock), tblock), alg)
-            # deal with the case where the output is not in-place
-            for (b′, b) in zip(Fblocks′, Fblocks)
-                b === b′ || copy_blocks!(b, b′)
+            dense = similar_dense(tblock)
+            try
+                Fblocks′ = MAK.$f!(copy_dense!(dense, tblock), alg)
+                try
+                    # deal with the case where the output is not in-place
+                    for (b′, b) in zip(Fblocks′, Fblocks)
+                        b === b′ || copy_blocks!(b, b′)
+                    end
+                finally
+                    _release_factor_tuple!(Fblocks′, (_unwrap_release_target(dense),))
+                end
+            finally
+                dense !== tblock && _tk_release_blockview!(dense)
             end
             return nothing
         end
@@ -39,14 +67,48 @@ end
 # Handle these separately because single output instead of tuple
 for f! in (
         :qr_null!, :lq_null!,
-        :svd_vals!, :eig_vals!, :eigh_vals!,
         :project_hermitian!, :project_antihermitian!, :project_isometric!,
     )
     @eval function MAK.$f!(t::AbstractBlockTensorMap, N, alg::AbstractAlgorithm)
         _tk_foreachblock(t, N) do _, (tblock, Nblock)
-            Nblock′ = MAK.$f!(copy_dense!(similar_dense(tblock), tblock), alg)
-            # deal with the case where the output is not the same as the input
-            Nblock === Nblock′ || copy_blocks!(Nblock, Nblock′)
+            dense = similar_dense(tblock)
+            try
+                Nblock′ = MAK.$f!(copy_dense!(dense, tblock), alg)
+                try
+                    # deal with the case where the output is not the same as the input
+                    Nblock === Nblock′ || copy_blocks!(Nblock, Nblock′)
+                finally
+                    _release_factor_tuple!((Nblock′,), (_unwrap_release_target(dense),))
+                end
+            finally
+                dense !== tblock && _tk_release_blockview!(dense)
+            end
+            return nothing
+        end
+        return N
+    end
+end
+
+# Eigen/singular values write directly into the preallocated SectorVector block
+for f! in (:svd_vals!, :eig_vals!, :eigh_vals!)
+    @eval function MAK.$f!(t::AbstractBlockTensorMap, N, alg::AbstractAlgorithm)
+        _tk_foreachblock(t, N) do _, (tblock, Nblock)
+            dense = similar_dense(tblock)
+            try
+                Nblock′ = MAK.$f!(copy_dense!(dense, tblock), Nblock, alg)
+                if Nblock !== Nblock′
+                    try
+                        copy_blocks!(Nblock, Nblock′)
+                    finally
+                        _release_factor_tuple!(
+                            (Nblock′,),
+                            (_unwrap_release_target(dense), _unwrap_release_target(Nblock)),
+                        )
+                    end
+                end
+            finally
+                dense !== tblock && _tk_release_blockview!(dense)
+            end
             return nothing
         end
         return N
@@ -80,10 +142,20 @@ end
 # - `MAK.diagview` silently does not alias into a `BlockMatrix`, so subtracting the identity there is a no-op.
 # Densifying sidesteps both, and preserves the storage type of the blocks.
 function MAK.is_left_isometric(A::BlockMatrix; kwargs...)
-    return MAK.is_left_isometric(copy_dense!(similar_dense(A), A); kwargs...)
+    dense = similar_dense(A)
+    try
+        return MAK.is_left_isometric(copy_dense!(dense, A); kwargs...)
+    finally
+        dense !== A && _tk_release_blockview!(dense)
+    end
 end
 function MAK.is_right_isometric(A::BlockMatrix; kwargs...)
-    return MAK.is_right_isometric(copy_dense!(similar_dense(A), A); kwargs...)
+    dense = similar_dense(A)
+    try
+        return MAK.is_right_isometric(copy_dense!(dense, A); kwargs...)
+    finally
+        dense !== A && _tk_release_blockview!(dense)
+    end
 end
 
 # Make sure sparse blocktensormaps have dense outputs
