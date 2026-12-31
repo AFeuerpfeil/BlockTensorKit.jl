@@ -65,9 +65,9 @@ end
                 tdst[I′], v, p, conjsrc, levels, twistmask, α′, γ, backend, allocator
             )
         else
-            tdst[I′] = _braid_block!(
-                newblock(tdst, I′, allocator), v, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator
-            )
+            _set_newblock!(tdst, I′, allocator) do b
+                _braid_block!(b, v, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator)
+            end
         end
     end
     return tdst
@@ -127,9 +127,9 @@ end
             γ = iszero(β′) ? Zero() : β′
             tdst[I1] = _braid_block!(tdst[I1], tsrc, p, conjsrc, levels, twistmask, α′, γ, backend, allocator)
         else
-            tdst[I1] = _braid_block!(
-                newblock(tdst, I1, allocator), tsrc, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator
-            )
+            _set_newblock!(tdst, I1, allocator) do b
+                _braid_block!(b, tsrc, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator)
+            end
         end
     end
     return tdst

@@ -437,7 +437,9 @@ end
     return if haskey(C, I)
         C[I] = _mul!!(C[I], A, B, α, β)
     elseif istemp(C)
-        C[I] = _mul!!(newblock(C, I, allocator), A, B, α, Zero())
+        _set_newblock!(C, I, allocator) do b
+            _mul!!(b, A, B, α, Zero())
+        end
     else
         C[I] = _mul!!(nothing, A, B, α, β)
     end
