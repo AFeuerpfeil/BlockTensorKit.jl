@@ -1122,7 +1122,7 @@ end
     end
 
     @testset "AF-3, AF-9, AF-12: sparse copyC allocator, planartrace! zero alpha, newblock leak guard" begin
-        using VectorInterface: One, Zero
+        using VectorInterface
         backend = TensorOperations.DefaultBackend()
 
         # AF-3: copyC = true with sparse A, B (non-BLAS pAB and adjoint C) + allocator forwarding
@@ -1153,6 +1153,7 @@ end
             @test isempty(alloc.live)
         end
         # Rank-3 x rank-3 -> rank-4 forces copyC = true for all 4 contraction candidates
+        # (including on non-BlasFloat BigFloat generic _block_mul!)
         V2r = SumSpace(ℝ^2, ℝ^2)
         A3 = sprand(Float64, V2r ⊗ V2r ← V2r, 0.6)
         B3 = sprand(Float64, V2r ← V2r ⊗ V2r, 0.6)
@@ -1170,6 +1171,15 @@ end
         )
         @test convert(TensorMap, C4) ≈ C4ref
         @test alloc4.foreign[] == 0 && isempty(alloc4.live)
+        # StrictTrackingAllocator on copyA = false, copyB = false, copyC = true reaches _flat_block_mul!
+        _check_balanced_and_exception_safe(; min_allocs = 1) do al
+            zerovector!(C4)
+            TensorOperations.tensorcontract!(
+                C4, A3, ((1, 2), (3,)), false, B3, ((1,), (2, 3)), false, ((1, 3), (2, 4)),
+                One(), Zero(), backend, al,
+            )
+            @test convert(TensorMap, C4) ≈ C4ref
+        end
         # Disjoint sparse A, B with copyC = true leaves sparse Cnew empty and frees nothing
         V2 = SumSpace(ℂ^2, ℂ^2)
         TT2 = TensorMap{Float64, ComplexSpace, 1, 1, Vector{Float64}}
@@ -1187,26 +1197,87 @@ end
         @test nonzero_length(Cdisj) == 0
         @test cnt_disj.allocs == cnt_disj.frees == 0
 
-        # Non-BlasFloat generic _block_mul! path with copyC = true
-        TTi = TensorMap{BigFloat, CartesianSpace, 1, 1, Vector{BigFloat}}
-        Abig = SparseBlockTensorMap{TTi}(undef, V2r ← V2r)
-        Bbig = SparseBlockTensorMap{TTi}(undef, V2r ← V2r)
-        Cbig = SparseBlockTensorMap{TTi}(undef, V2r ← V2r)
-        Abig[CartesianIndex(1, 2)] = TensorMap(BigFloat[1 2; 3 4], ℝ^2 ← ℝ^2)
-        Bbig[CartesianIndex(2, 1)] = TensorMap(BigFloat[5 6; 7 8], ℝ^2 ← ℝ^2)
-        Cbig_ref = convert(TensorMap, Cbig)
+        # Non-BlasFloat generic _block_mul! path with copyC = true forced via interleaved rank-4 pAB
+        TT3big = TensorMap{BigFloat, CartesianSpace, 2, 1, Vector{BigFloat}}
+        TT3big_r = TensorMap{BigFloat, CartesianSpace, 1, 2, Vector{BigFloat}}
+        TT4big = TensorMap{BigFloat, CartesianSpace, 2, 2, Vector{BigFloat}}
+        A3big = SparseBlockTensorMap{TT3big}(undef, V2r ⊗ V2r ← V2r)
+        B3big = SparseBlockTensorMap{TT3big_r}(undef, V2r ← V2r ⊗ V2r)
+        C4big = SparseBlockTensorMap{TT4big}(undef, V2r ⊗ V2r ← V2r ⊗ V2r)
+        A3big[CartesianIndex(1, 1, 1)] = TensorMap(BigFloat[1 2; 3 4; 5 6; 7 8], ℝ^2 ⊗ ℝ^2 ← ℝ^2)
+        A3big[CartesianIndex(2, 2, 2)] = TensorMap(BigFloat[2 1; 4 3; 6 5; 8 7], ℝ^2 ⊗ ℝ^2 ← ℝ^2)
+        B3big[CartesianIndex(1, 1, 2)] = TensorMap(BigFloat[1 0 2 1; 0 1 1 2], ℝ^2 ← ℝ^2 ⊗ ℝ^2)
+        B3big[CartesianIndex(2, 2, 1)] = TensorMap(BigFloat[2 1 0 1; 1 2 1 0], ℝ^2 ← ℝ^2 ⊗ ℝ^2)
+        C4big_ref = convert(TensorMap, C4big)
         alloc_big = StrictTrackingAllocator(TensorOperations.DefaultAllocator())
         TensorOperations.tensorcontract!(
-            Cbig, Abig, ((1,), (2,)), false, Bbig, ((1,), (2,)), false, ((2,), (1,)),
+            C4big, A3big, ((1, 2), (3,)), false, B3big, ((1,), (2, 3)), false, ((1, 3), (2, 4)),
             One(), Zero(), backend, alloc_big,
         )
         TensorOperations.tensorcontract!(
-            Cbig_ref, convert(TensorMap, Abig), ((1,), (2,)), false,
-            convert(TensorMap, Bbig), ((1,), (2,)), false, ((2,), (1,)),
+            C4big_ref, convert(TensorMap, A3big), ((1, 2), (3,)), false,
+            convert(TensorMap, B3big), ((1,), (2, 3)), false, ((1, 3), (2, 4)),
             One(), Zero(), backend, TensorOperations.DefaultAllocator(),
         )
-        @test convert(TensorMap, Cbig) ≈ Cbig_ref
+        @test convert(TensorMap, C4big) ≈ C4big_ref
+        @test alloc_big.allocs >= 6 # 2 Anew + 2 Bnew + 2 Cnew temporary blocks
         @test _is_balanced(alloc_big)
+
+        # Throw inside _flat_block_mul! (zerovector! after newblock) on copyC = true sparse BlasFloat A/B
+        struct _ThrowZeroVec{T, V <: DenseVector{T}} <: DenseVector{T}
+            data::V
+            count::Base.RefValue{Int}
+            fail_on::Int
+        end
+        Base.size(v::_ThrowZeroVec) = size(v.data)
+        Base.IndexStyle(::Type{<:_ThrowZeroVec}) = IndexLinear()
+        Base.getindex(v::_ThrowZeroVec, i::Int) = v.data[i]
+        Base.setindex!(v::_ThrowZeroVec, x, i::Int) = (v.data[i] = x)
+        Base.strides(v::_ThrowZeroVec) = strides(v.data)
+        Base.elsize(::Type{<:_ThrowZeroVec{T, V}}) where {T, V} = Base.elsize(V)
+        Base.pointer(v::_ThrowZeroVec) = pointer(v.data)
+        function VectorInterface.zerovector!(v::_ThrowZeroVec)
+            v.count[] += 1
+            v.count[] == v.fail_on && throw(ErrorException("zerovector boom"))
+            VectorInterface.zerovector!(v.data)
+            return v
+        end
+        struct _ThrowZeroTrackingAllocator
+            inner::TrackingAllocator
+            count::Base.RefValue{Int}
+            fail_on::Int
+        end
+        function TensorOperations.tensoralloc(
+                ::Type{A}, structure, ::Val{true}, alloc::_ThrowZeroTrackingAllocator
+            ) where {A <: AbstractArray}
+            buf = TensorOperations.tensoralloc(A, structure, Val(true), alloc.inner)
+            return _ThrowZeroVec(buf, alloc.count, alloc.fail_on)
+        end
+        function TensorOperations.tensoralloc(
+                ::Type{A}, structure, ::Val{false}, alloc::_ThrowZeroTrackingAllocator
+            ) where {A <: AbstractArray}
+            return TensorOperations.tensoralloc(A, structure, Val(false), alloc.inner)
+        end
+        function TensorOperations.tensorfree!(v::_ThrowZeroVec, alloc::_ThrowZeroTrackingAllocator)
+            return TensorOperations.tensorfree!(v.data, alloc.inner)
+        end
+
+        A2_sp = SparseBlockTensorMap{TT2r}(undef, V2r ← V2r)
+        B2_sp = SparseBlockTensorMap{TT2r}(undef, V2r ← V2r)
+        A2_sp[CartesianIndex(1, 1)] = randn(Float64, ℝ^2 ← ℝ^2)
+        A2_sp[CartesianIndex(2, 2)] = randn(Float64, ℝ^2 ← ℝ^2)
+        B2_sp[CartesianIndex(1, 1)] = randn(Float64, ℝ^2 ← ℝ^2)
+        B2_sp[CartesianIndex(2, 2)] = randn(Float64, ℝ^2 ← ℝ^2)
+        for fail_on in (1, 2)
+            tz_inner = TrackingAllocator()
+            tz_alloc = _ThrowZeroTrackingAllocator(tz_inner, Ref(0), fail_on)
+            C2_adj = TensorKit.AdjointTensorMap(spzeros(Float64, V2r ← V2r))
+            @test_throws ErrorException("zerovector boom") TensorOperations.tensorcontract!(
+                C2_adj, A2_sp, ((1,), (2,)), false, B2_sp, ((1,), (2,)), false, ((1,), (2,)),
+                One(), Zero(), backend, tz_alloc,
+            )
+            @test isempty(tz_inner.live) && tz_inner.foreign[] == 0
+        end
 
         # Direct _block_mul! on empty temporary SparseBlockTensorMap requires allocator
         A1 = SparseBlockTensorMap{TT2}(undef, V2 ← V2)
@@ -1252,10 +1323,54 @@ end
                 @test nonzero_length(Cf) == (iszero(β) ? 0 : nnz_before)
             end
             @test cnt_pt.allocs == 0 && cnt_pt.frees == 0
+
+            # NaN-filled Cf with β == 0.0 + 0.0im clears NaNs
+            if iszero(β)
+                Cf_nan = Csparse ? sprand(ComplexF64, Vf1 ← Vf1, 0.5) : randn(ComplexF64, Vf1 ← Vf1)
+                for v in nonzero_values(Cf_nan)
+                    fill!(v.data, NaN + NaN * im)
+                end
+                @test TensorKit.planartrace!(
+                    Cf_nan, Bf, ((1,), (3,)), ((2,), (4,)), α, β, backend, cnt_pt
+                ) === Cf_nan
+                @test !any(isnan, convert(TensorMap, Cf_nan).data)
+                @test iszero(norm(Cf_nan))
+            end
         end
-        # SpaceMismatch still raised when α == 0
+        # istemp = true sparse destination keeps blocks (zeroed in place when β == 0) before tensorfree!
+        for β in (0.0 + 0.0im, 2.5 - 0.5im)
+            alloc_pt = TrackingAllocator()
+            Sf_type = sparseblocktensormaptype(typeof(Vf1), 1, 1, Vector{ComplexF64})
+            Cf_tmp = TensorOperations.tensoralloc(Sf_type, Vf1 ← Vf1, Val(true), alloc_pt)
+            try
+                I11_pt = CartesianIndex(1, 1)
+                BlockTensorKit._set_newblock!(zerovector!, Cf_tmp, I11_pt, alloc_pt)
+                iszero(β) ? fill!(Cf_tmp[I11_pt].data, NaN + NaN * im) : randn!(Cf_tmp[I11_pt].data)
+                orig_val = iszero(β) ? zero(ComplexF64) : copy(Cf_tmp[I11_pt].data)
+                n_live = length(alloc_pt.live)
+                @test TensorKit.planartrace!(
+                    Cf_tmp, Bf, ((1,), (3,)), ((2,), (4,)), Zero(), β, backend, alloc_pt
+                ) === Cf_tmp
+                @test nonzero_length(Cf_tmp) == 1
+                @test length(alloc_pt.live) == n_live
+                if iszero(β)
+                    @test !any(isnan, Cf_tmp[I11_pt].data)
+                    @test iszero(Cf_tmp[I11_pt].data)
+                else
+                    @test Cf_tmp[I11_pt].data ≈ β * orig_val
+                end
+            finally
+                TensorOperations.tensorfree!(Cf_tmp, alloc_pt)
+            end
+            @test isempty(alloc_pt.live) && alloc_pt.foreign[] == 0
+        end
+        # SpaceMismatch and IndexError still raised when α == 0
         @test_throws SpaceMismatch TensorKit.planartrace!(
             spzeros(ComplexF64, Vf2 ← Vf2), Bf, ((1,), (3,)), ((2,), (4,)), Zero(), Zero(),
+            backend, TensorOperations.DefaultAllocator(),
+        )
+        @test_throws IndexError TensorKit.planartrace!(
+            spzeros(ComplexF64, Vf1 ← Vf1), Bf, ((1,), (3,)), ((2,), ()), Zero(), Zero(),
             backend, TensorOperations.DefaultAllocator(),
         )
 
