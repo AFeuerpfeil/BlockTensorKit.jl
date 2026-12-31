@@ -175,7 +175,7 @@ function _tensoralloc(
     C = TO.tensoralloc(ttype, structure, istemp, allocator)
     if istemp === Val(true)
         try
-            foreach(I -> haskey(C, I) || (C[I] = newblock(C, I, allocator)), keys)
+            foreach(I -> haskey(C, I) || _set_newblock!(identity, C, I, allocator), keys)
         catch
             TO.tensorfree!(C, allocator)
             rethrow()
@@ -216,7 +216,7 @@ function _tensoralloc_add(
             try
                 for I in nonzero_keys(A)
                     J = CartesianIndex(TT.getindices(I.I, p))
-                    haskey(C, J) || (C[J] = newblock(C, J, allocator))
+                    haskey(C, J) || _set_newblock!(identity, C, J, allocator)
                 end
             catch
                 TO.tensorfree!(C, allocator)
@@ -303,11 +303,15 @@ end
     if copyC
         N₁ = length(pAnew[1])
         pAB_triv = (ntuple(identity, N₁), ntuple(i -> N₁ + i, length(pBnew[2])))
-        Cnew = TO.tensoralloc_contract(
-            TC, Anew, pAnew, adjA, Bnew, pBnew, adjB, pAB_triv, Val(true), allocator
+        Cnew_type = TO.tensorcontract_type(
+            TC, Anew, pAnew, adjA, Bnew, pBnew, adjB, pAB_triv
         )
+        Cnew_structure = TO.tensorcontract_structure(
+            Anew, pAnew, adjA, Bnew, pBnew, adjB, pAB_triv
+        )
+        Cnew = TO.tensoralloc(Cnew_type, Cnew_structure, Val(true), allocator)
         try
-            _block_mul!(Cnew, Anew, adjA, Bnew, adjB, One(), Zero())
+            _block_mul!(Cnew, Anew, adjA, Bnew, adjB, One(), Zero(), allocator)
             if C_orig isa AdjointTensorMap
                 TO.tensoradd!(C_orig, Cnew, pAB, false, α, β, backend, allocator)
             else
@@ -491,12 +495,16 @@ function TO.tensorfree!(::SparseBlockTensorMap{<:_HostArrayTM}, ::TO.DefaultAllo
     return nothing
 end
 
-@inline function _trace_block_dst(tdst::AbstractBlockTensorMap, Idst::CartesianIndex, allocator)
-    if haskey(tdst, Idst)
-        return tdst[Idst], one(scalartype(tdst))
-    else
-        return newblock(tdst, Idst, allocator), Zero()
+# Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion.
+@inline function _set_newblock!(f, t, I, allocator)
+    b = newblock(t, I, allocator)
+    try
+        t[I] = f(b)
+    catch
+        istemp(t) && TO.tensorfree!(b, allocator)
+        rethrow()
     end
+    return t
 end
 
 function _check_trace_spaces(tdst, tsrc, (p₁, p₂)::Index2Tuple, (q₁, q₂)::Index2Tuple, conjA::Bool)
@@ -566,17 +574,31 @@ function _block_tensortrace!(
         @inbounds for (Isrc, vsrc) in nonzero_pairs(tsrc)
             TT.getindices(Isrc.I, q₁) == TT.getindices(Isrc.I, q₂) || continue
             Idst = CartesianIndex(TT.getindices(Isrc.I, p_lin))
-            c, γ = _trace_block_dst(tdst, Idst, allocator)
-            tdst[Idst] = _tensortrace_block!(
-                c, vsrc, (p₁, p₂), (q₁, q₂), conjA, α′, γ, backend, allocator
-            )
+            if haskey(tdst, Idst)
+                tdst[Idst] = _tensortrace_block!(
+                    tdst[Idst], vsrc, (p₁, p₂), (q₁, q₂), conjA, α′, one(TC), backend, allocator
+                )
+            else
+                _set_newblock!(tdst, Idst, allocator) do c
+                    _tensortrace_block!(
+                        c, vsrc, (p₁, p₂), (q₁, q₂), conjA, α′, Zero(), backend, allocator
+                    )
+                end
+            end
         end
     elseif tdst isa AbstractBlockTensorMap
         Idst = first(CartesianIndices(tdst))
-        c, γ = _trace_block_dst(tdst, Idst, allocator)
-        tdst[Idst] = _tensortrace_block!(
-            c, tsrc, (p₁, p₂), (q₁, q₂), conjA, α′, γ, backend, allocator
-        )
+        if haskey(tdst, Idst)
+            tdst[Idst] = _tensortrace_block!(
+                tdst[Idst], tsrc, (p₁, p₂), (q₁, q₂), conjA, α′, one(TC), backend, allocator
+            )
+        else
+            _set_newblock!(tdst, Idst, allocator) do c
+                _tensortrace_block!(
+                    c, tsrc, (p₁, p₂), (q₁, q₂), conjA, α′, Zero(), backend, allocator
+                )
+            end
+        end
     else
         @inbounds for (Isrc, vsrc) in nonzero_pairs(tsrc)
             TT.getindices(Isrc.I, q₁) == TT.getindices(Isrc.I, q₂) || continue
@@ -633,12 +655,20 @@ function TK.planartrace!(
     TC = scalartype(tdst)
     α′ = _norm_alpha(TC, α)
     isone(β) || (iszero(β) ? zerovector!(tdst) : scale!(tdst, β))
+    iszero(α′) && return tdst
     p_lin = (p₁..., p₂...)
     @inbounds for (Isrc, vsrc) in nonzero_pairs(tsrc)
         TT.getindices(Isrc.I, q₁) == TT.getindices(Isrc.I, q₂) || continue
         Idst = CartesianIndex(TT.getindices(Isrc.I, p_lin))
-        c, γ = _trace_block_dst(tdst, Idst, allocator)
-        tdst[Idst] = TK.planartrace!(c, vsrc, (p₁, p₂), (q₁, q₂), α′, γ, backend, allocator)
+        if haskey(tdst, Idst)
+            tdst[Idst] = TK.planartrace!(
+                tdst[Idst], vsrc, (p₁, p₂), (q₁, q₂), α′, one(TC), backend, allocator
+            )
+        else
+            _set_newblock!(tdst, Idst, allocator) do c
+                TK.planartrace!(c, vsrc, (p₁, p₂), (q₁, q₂), α′, Zero(), backend, allocator)
+            end
+        end
     end
     return tdst
 end

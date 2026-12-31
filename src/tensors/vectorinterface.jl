@@ -71,10 +71,10 @@ end
 @inline function _addblock!(
         f, t::AbstractBlockTensorMap, I::CartesianIndex, β::Number = one(scalartype(t)), allocator = nothing
     )
-    t[I] = if haskey(t, I)
-        iszero(β) ? f(t[I], Zero()) : f(t[I], β)
+    if haskey(t, I)
+        t[I] = iszero(β) ? f(t[I], Zero()) : f(t[I], β)
     else
-        f(newblock(t, I, allocator), Zero())
+        _set_newblock!(b -> f(b, Zero()), t, I, allocator)
     end
     return t
 end
