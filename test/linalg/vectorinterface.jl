@@ -180,3 +180,58 @@ end
         @test dot(y, x) ≈ inner(tdn, tdn)
     end
 end
+
+@testset "sparse VI.add zero shortcuts & VI.inner asymmetric probing" begin
+    V1 = SumSpace(ℂ^2, ℂ^1)
+    V2 = SumSpace(ℂ^1, ℂ^2, ℂ^1)
+    W = V1 ⊗ V2 ← V1 ⊗ V2
+    TTc = TensorMap{ComplexF64, ComplexSpace, 2, 2, Vector{ComplexF64}}
+
+    # Partial sparse tensors so untouched blocks in dense tdst must be zeroed (not undef)
+    sx = SparseBlockTensorMap{TTc}(undef, W)
+    sy = SparseBlockTensorMap{TTc}(undef, W)
+    for I in (CartesianIndex(1, 1, 1, 1), CartesianIndex(2, 3, 2, 3))
+        sy[I] = randn(ComplexF64, BlockTensorKit.eachspace(sy)[I])
+    end
+    sx[CartesianIndex(1, 1, 1, 1)] = randn(ComplexF64, BlockTensorKit.eachspace(sx)[CartesianIndex(1, 1, 1, 1)])
+    sx[CartesianIndex(1, 2, 1, 2)] = randn(ComplexF64, BlockTensorKit.eachspace(sx)[CartesianIndex(1, 2, 1, 2)])
+    sx[CartesianIndex(2, 1, 2, 1)] = randn(ComplexF64, BlockTensorKit.eachspace(sx)[CartesianIndex(2, 1, 2, 1)])
+    sx[CartesianIndex(2, 2, 2, 2)] = randn(ComplexF64, BlockTensorKit.eachspace(sx)[CartesianIndex(2, 2, 2, 2)])
+    dx = BlockTensorMap(sx)
+    dy = BlockTensorMap(sy)
+
+    for (y, x) in ((dy, sx), (sy, dx), (sy, sx), (dy, dx))
+        for α in (Zero(), 0.0, 1.5 - 0.25im), β in (Zero(), 0.0, 0.75 + 0.5im)
+            (iszero(α) || iszero(β)) || continue
+            res = add(y, x, α, β)
+            expected = if iszero(β) && iszero(α)
+                zerovector(convert(TensorMap, y), typeof(zero(scalartype(y)) * α + zero(scalartype(x)) * β))
+            elseif iszero(β)
+                scale(convert(TensorMap, x), α)
+            else
+                scale(convert(TensorMap, y), β)
+            end
+            res_tm = convert(TensorMap, res)
+            @test !any(isnan, res_tm.data)
+            @test res_tm ≈ expected
+            iszero(norm(expected)) && @test iszero(norm(res_tm))
+        end
+    end
+
+    # VI.inner asymmetric sparse probing (ComplexF64, nonzero_length(x) > nonzero_length(y), sesquilinear order)
+    @test nonzero_length(sx) > nonzero_length(sy)
+    ixy = @inferred inner(sx, sy)
+    iyx = @inferred inner(sy, sx)
+    @test ixy ≈ inner(dx, dy)
+    @test iyx ≈ inner(dy, dx)
+    @test ixy ≈ conj(iyx)
+    @test imag(ixy) != 0
+
+    # Disjoint and empty sparse pairs
+    s_disj = SparseBlockTensorMap{TTc}(undef, W)
+    s_disj[CartesianIndex(1, 3, 2, 1)] = randn(ComplexF64, BlockTensorKit.eachspace(s_disj)[CartesianIndex(1, 3, 2, 1)])
+    @test iszero(@inferred inner(sx, s_disj))
+    s_empty = spzeros(ComplexF64, W)
+    @test iszero(@inferred inner(sx, s_empty))
+    @test iszero(@inferred inner(s_empty, sy))
+end

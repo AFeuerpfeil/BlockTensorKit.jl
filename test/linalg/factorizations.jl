@@ -583,13 +583,18 @@ end
     @test TensorMap(rmul!(tcr, Du_r)) ≈ tcr0 * Du_r_dense
 
     # JLVector (GPUArrays) in-place diagonal scaling without scalar indexing
+    JLArrays.allowscalar(false)
     Du_j = adapt(JLVector{Float64}, Du_r)
-    tl_j = adapt(JLVector{Float64}, randn(Float64, Vu1 ← Vu2))
-    tl_j_ref = lmul!(Du_r, adapt(Vector{Float64}, tl_j))
-    @test adapt(Vector{Float64}, lmul!(Du_j, tl_j)) ≈ tl_j_ref
-    tr_j = adapt(JLVector{Float64}, randn(Float64, Vu2 ← Vu1))
-    tr_j_ref = rmul!(adapt(Vector{Float64}, tr_j), Du_r)
-    @test adapt(Vector{Float64}, rmul!(tr_j, Du_j)) ≈ tr_j_ref
+    for tl_cpu in (randn(Float64, Vu1 ← Vu2), sprand(Float64, Vu1 ← Vu2, 0.5), randn(Float64, Vu2 ← Vu1)')
+        tl_j = adapt(JLVector{Float64}, tl_cpu)
+        tl_j_ref = lmul!(Du_r, adapt(Vector{Float64}, tl_j))
+        @test adapt(Vector{Float64}, lmul!(Du_j, tl_j)) ≈ tl_j_ref
+    end
+    for tr_cpu in (randn(Float64, Vu2 ← Vu1), sprand(Float64, Vu2 ← Vu1, 0.5), randn(Float64, Vu1 ← Vu2)')
+        tr_j = adapt(JLVector{Float64}, tr_cpu)
+        tr_j_ref = rmul!(adapt(Vector{Float64}, tr_j), Du_r)
+        @test adapt(Vector{Float64}, rmul!(tr_j, Du_j)) ≈ tr_j_ref
+    end
 end
 
 struct _TestNonReleasableTM{T, S <: IndexSpace, I <: Sector, M <: AbstractMatrix{T}} <: AbstractTensorMap{T, S, 1, 1}
@@ -895,10 +900,15 @@ end
     const _MAK = BlockTensorKit.MAK
     struct _TestFactAlg <: _MAK.AbstractAlgorithm end
     struct _TestFactAllocAlg <: _MAK.AbstractAlgorithm end
+    struct _TestFactViewAlg <: _MAK.AbstractAlgorithm end
+    struct _TestFactThrowAlg <: _MAK.AbstractAlgorithm end
 
     function _MAK.qr_compact!(A::_TestTruncMat{T}, ::_TestFactAlg) where {T}
         out2 = _TestTruncMat(copy(A.data), :dense_tmp)
         return (A, out2) # first output aliases `dense`
+    end
+    function _MAK.qr_compact!(A::_TestTruncMat, ::_TestFactThrowAlg)
+        throw(ErrorException("fact boom"))
     end
     function _MAK.project_hermitian!(A::_TestTruncMat, ::_TestFactAlg)
         return A # returns `dense` directly
@@ -909,6 +919,10 @@ end
     function _MAK.svd_vals!(A::_TestTruncMat, out::AbstractVector, ::_TestFactAlg)
         copyto!(out, view(A.data, 1:length(out)))
         return out # in-place into preallocated SectorVector block
+    end
+    function _MAK.svd_vals!(A::_TestTruncMat, out::AbstractVector, ::_TestFactViewAlg)
+        copyto!(out, view(A.data, 1:length(out)))
+        return view(out, :) # wrapped alias of Nblock (Nblock′ !== Nblock)
     end
     const _VALS_ALLOC_FREED = Ref(0)
     function _MAK.svd_vals!(A::_TestTruncMat{T}, out::AbstractVector, ::_TestFactAllocAlg) where {T}
@@ -945,14 +959,29 @@ end
         data::Vector{T}
         freed::Base.RefValue{Int}
         derived_freed::Base.RefValue{Int}
+        live::IdSet{Any}
+        double_frees::Base.RefValue{Int}
+        is_derived::Bool
     end
     Base.size(v::_TestDerivedVec) = size(v.data)
     Base.getindex(v::_TestDerivedVec, i::Int) = v.data[i]
     Base.setindex!(v::_TestDerivedVec, x, i::Int) = (v.data[i] = x)
-    Base.view(v::_TestDerivedVec{T}, r::UnitRange{Int}) where {T} =
-        _TestDerivedVec{T}(collect(view(v.data, r)), v.derived_freed, v.derived_freed)
+    function Base.view(v::_TestDerivedVec{T}, r::UnitRange{Int}) where {T}
+        dv = _TestDerivedVec{T}(
+            collect(view(v.data, r)), v.derived_freed, v.derived_freed, v.live, v.double_frees, true
+        )
+        push!(v.live, dv)
+        return dv
+    end
     function TensorKit._release_blockview!(v::_TestDerivedVec)
         v.freed[] += 1
+        if v.is_derived
+            if v in v.live
+                delete!(v.live, v)
+            else
+                v.double_frees[] += 1
+            end
+        end
         return nothing
     end
     @static if isdefined(TensorKit, :_has_releasable_storage)
@@ -963,15 +992,22 @@ end
         f_d = Ref(0)
         f_1 = Ref(0)
         f_2 = Ref(0)
+        f_vd = Ref(0)
+        f_v = Ref(0)
         md = _TestTrackedMat(zeros(2, 2), f_d, :d)
         m1 = _TestTrackedMat(zeros(2, 2), f_1, :m1)
         m2 = _TestTrackedMat(zeros(2, 2), f_2, :m2)
+        vd = _TestTrackedVec(zeros(2), f_vd)
+        vv = _TestTrackedVec(zeros(2), f_v)
         BlockTensorKit._release_factor_tuple!((m1, m2), (md,))
         @test (f_d[], f_1[], f_2[]) == (0, 1, 1)
-        BlockTensorKit._release_factor_tuple!((md, m1', transpose(md), SubArray(m2, (:, :))), (md,))
-        @test (f_d[], f_1[], f_2[]) == (0, 2, 2)
-        BlockTensorKit._release_factor_tuple!((m1, m1), (md,))
-        @test f_1[] == 3
+        BlockTensorKit._release_factor_tuple!(
+            (md, m1', transpose(md), SubArray(m2, (:, :)), SubArray(m1', (:, :)), m1, Diagonal(vd), Diagonal(view(vv, 1:2))),
+            (md,),
+        )
+        @test (f_d[], f_1[], f_2[], f_vd[], f_v[]) == (0, 2, 2, 1, 1)
+        BlockTensorKit._release_factor_tuple!((m1, m1, vd, Diagonal(vd)), (md,))
+        @test (f_1[], f_vd[]) == (3, 2)
 
         Vc = U1Space(0 => 2, 1 => 2)
         Vs = SumSpace(Vc)
@@ -1003,6 +1039,11 @@ end
         _MAK.qr_compact!(bt, (Q, R), _TestFactAlg())
         @test _TRUNC_FREED[] == 4 # 2 sectors * (dense + out2), no double-free of dense
 
+        # Exception inside factorization releases `dense` once
+        _TRUNC_FREED[] = 0
+        @test_throws ErrorException("fact boom") _MAK.qr_compact!(bt, (Q, R), _TestFactThrowAlg())
+        @test _TRUNC_FREED[] == 1
+
         # Single output returning `dense` directly vs distinct buffer
         _TRUNC_FREED[] = 0
         _MAK.project_hermitian!(bt, Q, _TestFactAlg())
@@ -1011,7 +1052,7 @@ end
         _MAK.project_isometric!(bt, Q, _TestFactAlg())
         @test _TRUNC_FREED[] == 4 # 2 sectors * (dense + distinct out)
 
-        # *_vals! direct in-place write vs distinct fallback
+        # *_vals! direct in-place write vs wrapped alias vs distinct fallback
         S_freed = Ref(0)
         sv_in = TensorKit.SectorVector{Float64, U1Irrep, _TestTrackedVec{Float64}}(
             _TestTrackedVec(zeros(4), S_freed),
@@ -1023,6 +1064,12 @@ end
         @test _TRUNC_FREED[] == 2 # dense released per sector
         @test _VALS_ALLOC_FREED[] == 0 # no extra output allocated/released
         @test S_freed[] == 0 # caller's SectorVector storage untouched
+        @test all(c -> sv_in[c] == bt[1, 1].blks[c][1:2], blocksectors(bt))
+
+        _TRUNC_FREED[] = 0
+        _MAK.svd_vals!(bt, sv_in, _TestFactViewAlg())
+        @test _TRUNC_FREED[] == 2
+        @test S_freed[] == 0 # wrapped SubArray(Nblock, :) unwrapped to Nblock -> not freed
 
         _TRUNC_FREED[] = 0
         _VALS_ALLOC_FREED[] = 0
@@ -1031,7 +1078,7 @@ end
         @test _VALS_ALLOC_FREED[] == 2 # distinct output released per sector
         @test S_freed[] == 0
 
-        # lmul!/rmul! do not free base SubArray parent and do free derived diagonal slices
+        # lmul!/rmul! do not free base SubArray parent and do free derived diagonal slices once
         V2d = SumSpace(U1Space(0 => 2, 1 => 1), U1Space(0 => 1, 1 => 2))
         base_freed = Ref(0)
         raw_d = randn(Float64, reduceddim(V2d))
@@ -1043,14 +1090,20 @@ end
 
         der_base_freed = Ref(0)
         der_freed = Ref(0)
-        D_der = DiagonalTensorMap(_TestDerivedVec(copy(raw_d), der_base_freed, der_freed), V2d)
+        der_live = IdSet{Any}()
+        der_double_frees = Ref(0)
+        D_der = DiagonalTensorMap(
+            _TestDerivedVec(copy(raw_d), der_base_freed, der_freed, der_live, der_double_frees, false), V2d
+        )
         tl2 = randn(Float64, V2d ← V2d)
         lmul!(D_der, tl2)
         @test der_base_freed[] == 0
-        @test der_freed[] >= 4 # 2 sectors * 2 non-empty block rows (+ sector views from _blockview)
+        @test isempty(der_live) && der_double_frees[] == 0
+        @test der_freed[] == 6 # 2 sectors * (1 sector view + 2 block rows)
         der_freed[] = 0
         rmul!(tl2, D_der)
         @test der_base_freed[] == 0
-        @test der_freed[] >= 4
+        @test isempty(der_live) && der_double_frees[] == 0
+        @test der_freed[] == 6
     end
 end
