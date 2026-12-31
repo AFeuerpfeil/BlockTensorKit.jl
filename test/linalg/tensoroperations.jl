@@ -1412,4 +1412,145 @@ end
         @test TensorOperations.tensorfree!(BlockTensorMap(A1)) === nothing
         @test TensorOperations.tensorfree!(A1) === nothing
     end
+
+    @testset "trace_permute! entry point (7-arg, 8-arg, TrackingAllocator, istemp)" begin
+        using InteractiveUtils: which
+        backend = TensorOperations.DefaultBackend()
+        def_alloc = TensorOperations.DefaultAllocator()
+        V1c, V2c, V3c, V4c = SumSpace(ℂ^2, ℂ^1), SumSpace(ℂ^1, ℂ^2), SumSpace(ℂ^2, ℂ^3), SumSpace(ℂ^1, ℂ^2)
+        V1u = SumSpace(U1Space(0 => 2, 1 => 1), U1Space(-1 => 1, 0 => 1))
+        V2u = SumSpace(U1Space(0 => 1, 1 => 2), U1Space(-1 => 2, 1 => 1))
+        V3u = SumSpace(U1Space(0 => 1, -1 => 1), U1Space(1 => 1))
+        V4u = SumSpace(U1Space(0 => 1, 1 => 1), U1Space(-1 => 1, 0 => 2))
+        p = ((4,), (1,))
+        q = ((2, 3), (5, 6))
+
+        for (V1, V2, V3, V4) in ((V1c, V2c, V3c, V4c), (V1u, V2u, V3u, V4u)),
+                T in (Float64, ComplexF64),
+                Asparse in (false, true),
+                Csparse in (false, true)
+            Wsrc = V1 ⊗ V2 ⊗ V3 ← V4 ⊗ V2 ⊗ V3
+            A = Asparse ? sprand(T, Wsrc, 0.7) : randn(T, Wsrc)
+            # Ensure at least one traceable block is present for sparse inputs
+            if Asparse && nonzero_length(A) == 0
+                I1 = first(CartesianIndices(A))
+                A[I1] = randn(T, eachspace(A)[I1])
+            end
+            Ad = convert(TensorMap, A)
+            Wdst = TensorOperations.tensoradd_structure(A, p, false)
+
+            for (α, β) in ((one(T), zero(T)), (randn(T), randn(T)))
+                Cinit = Csparse ? sprand(T, Wdst, 0.5) : randn(T, Wdst)
+                C7 = copy(Cinit)
+                C8 = copy(Cinit)
+                Cref_blk = copy(Cinit)
+                Cref_dense = convert(TensorMap, Cinit)
+
+                if α == one(T) && β == zero(T) && !Asparse && !Csparse
+                    @test parentmodule(
+                        which(
+                            TensorKit.trace_permute!,
+                            (
+                                typeof(C7), typeof(A), typeof(p), typeof(q),
+                                typeof(α), typeof(β), typeof(backend),
+                            ),
+                        ),
+                    ) === BlockTensorKit
+                    @test parentmodule(
+                        which(
+                            TensorKit.trace_permute!,
+                            (
+                                typeof(C8), typeof(A), typeof(p), typeof(q),
+                                typeof(α), typeof(β), typeof(backend), typeof(def_alloc),
+                            ),
+                        ),
+                    ) === BlockTensorKit
+                end
+
+                @test TensorKit.trace_permute!(C7, A, p, q, α, β, backend) === C7
+                @test TensorKit.trace_permute!(C8, A, p, q, α, β, backend, def_alloc) === C8
+                TensorOperations.tensortrace!(Cref_blk, A, p, q, false, α, β, backend, def_alloc)
+                TensorOperations.tensortrace!(Cref_dense, Ad, p, q, false, α, β, backend, def_alloc)
+
+                @test convert(TensorMap, C7) ≈ Cref_dense
+                @test convert(TensorMap, C8) ≈ Cref_dense
+                @test convert(TensorMap, C7) ≈ convert(TensorMap, Cref_blk)
+
+                # Non-temp 8-arg call with StrictTrackingAllocator remains balanced
+                buf_nt = TensorOperations.BufferAllocator()
+                salloc_nt = StrictTrackingAllocator(buf_nt)
+                Cnt = copy(Cinit)
+                @test TensorKit.trace_permute!(Cnt, A, p, q, α, β, backend, salloc_nt) === Cnt
+                @test convert(TensorMap, Cnt) ≈ Cref_dense
+                @test _is_balanced(salloc_nt)
+                @test isempty(buf_nt)
+            end
+        end
+
+        # Temporary SparseBlockTensorMap destination (`istemp == true`):
+        # Temporaries must be passed the actual allocator they were created with:
+        # `DefaultAllocator()` works for `DefaultAllocator`-backed temporaries (7-arg & 8-arg),
+        # while custom-allocator temporaries require the 8-arg form with that allocator.
+        for (V1, V2, V3, V4) in ((V1c, V2c, V3c, V4c), (V1u, V2u, V3u, V4u)),
+                T in (Float64, ComplexF64)
+            Wsrc = V1 ⊗ V2 ⊗ V3 ← V4 ⊗ V2 ⊗ V3
+            A = sprand(T, Wsrc, 0.8)
+            I1 = first(CartesianIndices(A))
+            haskey(A, I1) || (A[I1] = randn(T, eachspace(A)[I1]))
+            Ad = convert(TensorMap, A)
+            Wdst = TensorOperations.tensoradd_structure(A, p, false)
+            Cs_tpl = spzeros(T, Wdst)
+            α = randn(T)
+            Cref = TensorOperations.tensortrace!(
+                convert(TensorMap, Cs_tpl), Ad, p, q, false, α, zero(T), backend, def_alloc,
+            )
+
+            # DefaultAllocator-backed temporary: 7-arg (defaults to DefaultAllocator()) and 8-arg
+            Ctmp_def7 = TensorOperations.tensoralloc(typeof(Cs_tpl), Wdst, Val(true), def_alloc)
+            try
+                @test TensorKit.trace_permute!(Ctmp_def7, A, p, q, α, zero(T), backend) === Ctmp_def7
+                @test convert(TensorMap, Ctmp_def7) ≈ Cref
+            finally
+                TensorOperations.tensorfree!(Ctmp_def7, def_alloc)
+            end
+
+            Ctmp_def8 = TensorOperations.tensoralloc(typeof(Cs_tpl), Wdst, Val(true), def_alloc)
+            try
+                @test TensorKit.trace_permute!(
+                    Ctmp_def8, A, p, q, α, zero(T), backend, def_alloc,
+                ) === Ctmp_def8
+                @test convert(TensorMap, Ctmp_def8) ≈ Cref
+            finally
+                TensorOperations.tensorfree!(Ctmp_def8, def_alloc)
+            end
+
+            # TrackingAllocator-backed temporary: 8-arg call uses allocator and frees cleanly
+            trk = TrackingAllocator()
+            Ctmp_trk = TensorOperations.tensoralloc(typeof(Cs_tpl), Wdst, Val(true), trk)
+            try
+                @test TensorKit.trace_permute!(Ctmp_trk, A, p, q, α, zero(T), backend, trk) === Ctmp_trk
+                @test !isempty(trk.live)
+                @test convert(typeof(Cref), Ctmp_trk) ≈ Cref
+            finally
+                TensorOperations.tensorfree!(Ctmp_trk, trk)
+            end
+            @test isempty(trk.live)
+            @test trk.foreign[] == 0
+
+            # StrictTrackingAllocator-backed temporary: asserts exact alloc/free balance
+            salloc = StrictTrackingAllocator(TensorOperations.ManualAllocator())
+            Ctmp_strict = TensorOperations.tensoralloc(typeof(Cs_tpl), Wdst, Val(true), salloc)
+            try
+                @test TensorKit.trace_permute!(
+                    Ctmp_strict, A, p, q, α, zero(T), backend, salloc,
+                ) === Ctmp_strict
+                @test salloc.allocs > 0
+                @test salloc.allocs == length(salloc.live)
+                @test convert(typeof(Cref), Ctmp_strict) ≈ Cref
+            finally
+                TensorOperations.tensorfree!(Ctmp_strict, salloc)
+            end
+            @test _is_balanced(salloc)
+        end
+    end
 end

@@ -644,10 +644,11 @@ function TK.trace_permute!(
         (p₁, p₂)::Index2Tuple,
         (q₁, q₂)::Index2Tuple,
         α::Number, β::Number,
-        backend::AbstractBackend = TO.DefaultBackend(),
+        backend = TO.DefaultBackend(),
+        allocator = TO.DefaultAllocator(),
     )
     α′ = _prepare_tensortrace!(tdst, tsrc, (p₁, p₂), (q₁, q₂), false, α, β)
-    return _block_tensortrace!(tdst, tsrc, (p₁, p₂), (q₁, q₂), false, α′, backend, nothing)
+    return _block_tensortrace!(tdst, tsrc, (p₁, p₂), (q₁, q₂), false, α′, backend, allocator)
 end
 
 # TensorKit's `planartrace!` only goes through `trace_permute!` for bosonic sectors, the others
