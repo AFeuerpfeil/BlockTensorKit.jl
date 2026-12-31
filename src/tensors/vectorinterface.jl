@@ -38,6 +38,9 @@ function VI.add(ty::AbstractBlockTensorMap, tx::AbstractBlockTensorMap, α::Numb
         end
     end
 
+    # skip the full pass over the operand whose coefficient vanishes
+    iszero(β) && return scale!(tdst, tx, α)
+    iszero(α) && return scale!(tdst, ty, β)
     return add!(scale!(tdst, ty, β), tx, α)
 end
 
@@ -100,12 +103,21 @@ end
 function VI.inner(x::AbstractBlockTensorMap, y::AbstractBlockTensorMap)
     space(x) == space(y) || throw(SpaceMismatch("$(space(x)) ≠ $(space(y))"))
     T = VI.promote_inner(x, y)
-    # only entries that are nonzero in both contribute
-    ks = if issparse(x) && issparse(y)
-        intersect(nonzero_keys(x), nonzero_keys(y))
-    else
-        nonzero_keys(issparse(y) ? y : x)
+    # only entries that are nonzero in both contribute: probe the larger with the smaller
+    if issparse(x) && issparse(y)
+        s = zero(T)
+        if nonzero_length(x) <= nonzero_length(y)
+            for (I, v) in nonzero_pairs(x)
+                haskey(y, I) && (s += inner(v, y[I]))
+            end
+        else
+            for (I, w) in nonzero_pairs(y)
+                haskey(x, I) && (s += inner(x[I], w))
+            end
+        end
+        return s
     end
+    ks = nonzero_keys(issparse(y) ? y : x)
     return sum(ks; init = zero(T)) do I
         inner(x[I], y[I])
     end
