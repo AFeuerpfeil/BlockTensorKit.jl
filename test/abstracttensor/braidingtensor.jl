@@ -46,3 +46,14 @@ end
         conj(Ab[-3 6 7; 8]) * x[1 3; 8]
     @test space(y) == ((⊞(ℙ^4) ⊗ (ℙ^1 ⊞ ℙ^4 ⊞ ℙ^16 ⊞ ℙ^4)) ← ⊞(ℙ^4))
 end
+
+@testset "BraidingTensor direct loop matches full scan" begin
+    V1 = SumSpace(ℂ^2, ℂ^3)
+    V2 = SumSpace(ℂ^1, ℂ^2, ℂ^3)
+    for adj in (false, true)
+        τ = BraidingTensor(V1, V2, adj)
+        expected = Set(I for I in CartesianIndices(τ) if I[1] == I[4] && I[2] == I[3])
+        @test Set(nonzero_keys(τ)) == expected
+        @test TensorMap(τ) ≈ (adj ? TensorMap(BraidingTensor(V1, V2))' : TensorMap(BraidingTensor(V1, V2)))
+    end
+end

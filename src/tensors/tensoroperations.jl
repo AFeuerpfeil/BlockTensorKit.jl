@@ -173,15 +173,21 @@ function _tensoralloc(
         ttype::Type{<:SparseBlockTensorMap}, structure, keys, istemp::Val, allocator
     )
     C = TO.tensoralloc(ttype, structure, istemp, allocator)
+    sizehint!(C.data, length(keys))
     if istemp === Val(true)
         try
-            foreach(I -> haskey(C, I) || _set_newblock!(identity, C, I, allocator), keys)
+            for I in keys
+                # `keys` is a `Set` from `contract_keys`, so entries are unique
+                _set_newblock!(identity, C, I, allocator)
+            end
         catch
             TO.tensorfree!(C, allocator)
             rethrow()
         end
     else
-        foreach(I -> haskey(C, I) || (C[I] = newblock(C, I, allocator)), keys)
+        for I in keys
+            C[I] = newblock(C, I, allocator)
+        end
     end
     return C
 end
@@ -211,11 +217,13 @@ function _tensoralloc_add(
     structure = TO.tensoradd_structure(A, pA, conjA)
     if ttype <: SparseBlockTensorMap
         C = TO.tensoralloc(ttype, structure, istemp, allocator)
+        sizehint!(C.data, nonzero_length(A))
         p = TO.linearize(pA)
         if istemp === Val(true)
             try
                 for I in nonzero_keys(A)
                     J = CartesianIndex(TT.getindices(I.I, p))
+                    # `p` may drop traced legs, so distinct `I` can map to the same `J`.
                     haskey(C, J) || _set_newblock!(identity, C, J, allocator)
                 end
             catch
@@ -705,11 +713,13 @@ function TK.BraidingTensor{T, S, A}(
     cod, dom = adjoint ? (V1 ⊗ V2, V2 ⊗ V1) : (V2 ⊗ V1, V1 ⊗ V2)
     tdst = SparseBlockTensorMap{τtype}(undef, cod, dom)
     Vs = eachspace(tdst)
-    @inbounds for I in CartesianIndices(tdst)
-        if I[1] == I[4] && I[2] == I[3]
-            V = Vs[I]
-            tdst[I] = adjoint ? τtype(V[1], V[2], true) : τtype(V[2], V[1], false)
-        end
+    sz1, sz2, sz3, sz4 = size(tdst)
+    n1, n2 = min(sz1, sz4), min(sz2, sz3)
+    sizehint!(tdst.data, n1 * n2)
+    @inbounds for j in 1:n2, i in 1:n1
+        I = CartesianIndex(i, j, j, i)
+        V = Vs[I]
+        tdst[I] = adjoint ? τtype(V[1], V[2], true) : τtype(V[2], V[1], false)
     end
     return tdst
 end
