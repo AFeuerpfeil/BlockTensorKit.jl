@@ -223,16 +223,21 @@ function diagonalentries(t::SparseBlockTensorMap)
     dom_carts = CartesianIndices(TT.getindices(size(t), domainind(t)))
     row_offs = Vector{Int}(undef, length(cod_carts) + 1)
     col_offs = Vector{Int}(undef, length(dom_carts) + 1)
+    ncod = length(cod_carts)
     for c in blocksectors(t)
         _blockoffsets!(row_offs, cod, cod_carts, c)
         _blockoffsets!(col_offs, dom, dom_carts, c)
+        i_start = 1
         @inbounds for (j, Jdom) in enumerate(dom_carts)
             c0, c1 = col_offs[j], col_offs[j + 1]
             c0 < c1 || continue
-            for (i, Icod) in enumerate(cod_carts)
+            while i_start <= ncod && row_offs[i_start + 1] <= c0
+                i_start += 1
+            end
+            for i in i_start:ncod
                 r0, r1 = row_offs[i], row_offs[i + 1]
                 r0 >= c1 && break
-                max(r0, c0) < min(r1, c1) && push!(entries, CartesianIndex(Icod, Jdom))
+                max(r0, c0) < min(r1, c1) && push!(entries, CartesianIndex(cod_carts[i], Jdom))
             end
         end
     end

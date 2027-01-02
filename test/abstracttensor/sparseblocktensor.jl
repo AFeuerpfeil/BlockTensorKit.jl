@@ -349,10 +349,33 @@ end
     @test t' * t ≈ id(domain(t))
 
     # diagonalentries & storeentries! on empty-sector, 0-leg, and rectangular spaces
-    Vzero = SumSpace(ℂ^0, ℂ^2, ℂ^1)
-    for Wdiag in (Vzero ⊗ Vzero ← Vzero ⊗ Vzero, Vzero ← one(Vzero), one(Vzero) ← Vzero, Vu ⊗ Vu ← Vu)
+    function diagonalentries_ref(t)
+        entries = Set{CartesianIndex{ndims(t)}}()
+        cod, dom = codomain(t), domain(t)
+        cod_carts = CartesianIndices(map(k -> size(t, k), codomainind(t)))
+        dom_carts = CartesianIndices(map(k -> size(t, k), domainind(t)))
+        row_offs = Vector{Int}(undef, length(cod_carts) + 1)
+        col_offs = Vector{Int}(undef, length(dom_carts) + 1)
+        for c in blocksectors(t)
+            BlockTensorKit._blockoffsets!(row_offs, cod, cod_carts, c)
+            BlockTensorKit._blockoffsets!(col_offs, dom, dom_carts, c)
+            for (j, Jdom) in enumerate(dom_carts), (i, Icod) in enumerate(cod_carts)
+                r0, r1 = row_offs[i], row_offs[i + 1]
+                c0, c1 = col_offs[j], col_offs[j + 1]
+                max(r0, c0) < min(r1, c1) && push!(entries, CartesianIndex(Icod, Jdom))
+            end
+        end
+        return entries
+    end
+    Vzero = SumSpace(ℂ^0, ℂ^2, ℂ^0, ℂ^1)
+    Vuz = Vect[U1Irrep](0 => 0) ⊞ Vect[U1Irrep](0 => 2, 1 => 1) ⊞ Vect[U1Irrep](1 => 0, -1 => 1) ⊞ Vect[U1Irrep](0 => 1, 1 => 2)
+    for Wdiag in (
+            Vzero ⊗ Vzero ← Vzero ⊗ Vzero, Vzero ← one(Vzero), one(Vzero) ← Vzero,
+            Vu ⊗ Vu ← Vu, Vuz ⊗ Vuz ← Vuz, Vuz ← Vuz ⊗ Vuz,
+        )
         ts = spzeros(Float64, Wdiag)
         diag_inds = BlockTensorKit.diagonalentries(ts)
+        @test diag_inds == diagonalentries_ref(ts)
         @test all(I -> dim(eachspace(ts)[I]) > 0, diag_inds)
         @test BlockTensorKit.storeentries!(spzeros(Float64, Wdiag), diag_inds) isa SparseBlockTensorMap
         @test Set(nonzero_keys(BlockTensorKit.storeentries!(spzeros(Float64, Wdiag), in(diag_inds)))) == diag_inds
