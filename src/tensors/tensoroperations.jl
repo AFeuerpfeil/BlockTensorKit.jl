@@ -291,12 +291,14 @@ function _block_contract_memcost(dimA, dimB, dimC, C, A, pA, conjA, B, pB, conjB
         dimC * !TO.isblasdestination(C, ipAB)
 end
 
+@inline _contract_cost_dim(t) = issparse(t) ? sum(dim, nonzero_values(t); init = 0) : dim(t)
+
 function _block_contraction_twistmasks(A, pA, conjA, B, pB, conjB, copyA, copyB)
     twists = map(i -> isdual(TO.tensorstructure(B, i, conjB)), pB[1])
     notwistA = map(Returns(false), TO.linearize(pA))
     notwistB = map(Returns(false), TO.linearize(pB))
     (BraidingStyle(sectortype(B)) isa Fermionic && any(twists)) || return notwistA, notwistB
-    twistA = copyA ⊻ copyB ? copyA : dim(A) < dim(B)
+    twistA = copyA ⊻ copyB ? copyA : _contract_cost_dim(A) < _contract_cost_dim(B)
     return twistA ? ((map(Returns(false), pA[1])..., twists...), notwistB) :
         (notwistA, (twists..., map(Returns(false), pB[2])...))
 end
@@ -428,7 +430,7 @@ function _block_contract!(
         (C isa AdjointBlockTensorMap ? parent(C) : convert(BlockTensorMap, C))
 
     pA′, pB′, pA″, pB″, pAB′ = TK._contract_candidates(pA, pB, pAB)
-    dA, dB, dC = dim(A′), dim(B′), dim(C)
+    dA, dB, dC = _contract_cost_dim(A′), _contract_cost_dim(B′), _contract_cost_dim(C)
     TC = scalartype(C)
     αn = _norm_alpha(TC, α)
     βn = _norm_beta(TC, β)

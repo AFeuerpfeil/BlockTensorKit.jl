@@ -322,4 +322,8 @@ end
     c_dst2 = _TestCustomSparseBTM(W, Dict(I11 => zero(b11), I22 => zero(b22)), (I33, zero(b33)))
     copy!(c_dst2, sp_ref)
     @test c_dst2 == sp_ref
+    @test BlockTensorKit._contract_cost_dim(c1) == dim(b11) + dim(b22) + dim(b33)
+    @test BlockTensorKit._contract_cost_dim(sp_ref) == dim(b11) + dim(b22) + dim(b33)
+    @test BlockTensorKit._contract_cost_dim(spzeros(Float64, W)) == 0
+    @test BlockTensorKit._contract_cost_dim(d_ref) == dim(d_ref)
 end
