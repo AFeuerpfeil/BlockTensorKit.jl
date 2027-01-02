@@ -291,7 +291,14 @@ function _block_contract_memcost(dimA, dimB, dimC, C, A, pA, conjA, B, pB, conjB
         dimC * !TO.isblasdestination(C, ipAB)
 end
 
-@inline _contract_cost_dim(t) = issparse(t) ? sum(dim, nonzero_values(t); init = 0) : dim(t)
+@inline function _contract_cost_dim(t)
+    t isa AdjointTensorMap && return _contract_cost_dim(parent(t))
+    t isa SparseBlockTensorMap && return sum(dim, nonzero_values(t); init = 0)
+    issparse(t) && return let spaces = SumSpaceIndices(space(t))
+        sum(I -> dim(spaces[I]), nonzero_keys(t); init = 0)
+    end
+    return dim(t)
+end
 
 function _block_contraction_twistmasks(A, pA, conjA, B, pB, conjB, copyA, copyB)
     twists = map(i -> isdual(TO.tensorstructure(B, i, conjB)), pB[1])

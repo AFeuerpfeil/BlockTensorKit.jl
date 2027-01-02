@@ -192,7 +192,7 @@ end
 # Blocks of missing entries are detached zeros, so the in-place fillers that write through
 # `blocks` first store the (nonempty) entries they write to.
 function storeentries!(t::SparseBlockTensorMap, keep = Returns(true))
-    for (I, V) in pairs(eachspace(t))
+    for (I, V) in pairs(IndexCartesian(), eachspace(t))
         !haskey(t, I) && dim(V) > 0 && keep(I) && (t[I] = zerovector!(newblock(t, I)))
     end
     return t
@@ -204,7 +204,7 @@ function storeentries!(t::SparseBlockTensorMap, inds::AbstractSet{<:CartesianInd
     end
     return t
 end
-storeentries!(t::SparseBlockTensorMap, keep::Base.Fix2{typeof(in), <:AbstractSet}) =
+storeentries!(t::SparseBlockTensorMap, keep::Base.Fix2{typeof(in), <:AbstractSet{<:CartesianIndex}}) =
     storeentries!(t, keep.x)
 function _blockoffsets!(
         offs::Vector{Int}, P::ProductSumSpace{S, N}, carts::CartesianIndices{N}, c::Sector

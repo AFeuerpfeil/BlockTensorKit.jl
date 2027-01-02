@@ -255,7 +255,9 @@ struct _TestCustomSparseBTM{TT <: TensorMap{Float64, ComplexSpace, 1, 1}, S <: I
     space::BlockTensorKit.TensorMapSumSpace{S, 1, 1}
     entries::Dict{CartesianIndex{2}, TT}
     extra::Tuple{CartesianIndex{2}, TT}
+    nzval_calls::Base.RefValue{Int}
 end
+_TestCustomSparseBTM(space, entries, extra) = _TestCustomSparseBTM(space, entries, extra, Ref(0))
 Base.eltype(::Type{<:_TestCustomSparseBTM{TT}}) where {TT} = TT
 VectorInterface.scalartype(::Type{<:_TestCustomSparseBTM{TT}}) where {TT} = scalartype(TT)
 TensorKit.space(t::_TestCustomSparseBTM) = t.space
@@ -263,8 +265,10 @@ BlockTensorKit.issparse(::_TestCustomSparseBTM) = true
 BlockTensorKit.nonzero_length(t::_TestCustomSparseBTM) = length(t.entries) + 1
 BlockTensorKit.nonzero_keys(t::_TestCustomSparseBTM) =
     Iterators.flatten((keys(t.entries), (t.extra[1],)))
-BlockTensorKit.nonzero_values(t::_TestCustomSparseBTM) =
-    Iterators.flatten((values(t.entries), (v for v in (t.extra[2],))))
+function BlockTensorKit.nonzero_values(t::_TestCustomSparseBTM)
+    t.nzval_calls[] += 1
+    return Iterators.flatten((values(t.entries), (v for v in (t.extra[2],))))
+end
 BlockTensorKit.nonzero_pairs(t::_TestCustomSparseBTM) =
     Iterators.flatten((pairs(t.entries), (t.extra,)))
 function Base.haskey(t::_TestCustomSparseBTM, I::CartesianIndex{2})
@@ -322,8 +326,14 @@ end
     c_dst2 = _TestCustomSparseBTM(W, Dict(I11 => zero(b11), I22 => zero(b22)), (I33, zero(b33)))
     copy!(c_dst2, sp_ref)
     @test c_dst2 == sp_ref
+    calls_before = c1.nzval_calls[]
     @test BlockTensorKit._contract_cost_dim(c1) == dim(b11) + dim(b22) + dim(b33)
+    @test BlockTensorKit._contract_cost_dim(TensorKit.AdjointTensorMap(c1)) == dim(b11) + dim(b22) + dim(b33)
+    @test c1.nzval_calls[] == calls_before
     @test BlockTensorKit._contract_cost_dim(sp_ref) == dim(b11) + dim(b22) + dim(b33)
+    @test BlockTensorKit._contract_cost_dim(TensorKit.AdjointTensorMap(sp_ref)) == dim(b11) + dim(b22) + dim(b33)
+    @test BlockTensorKit._contract_cost_dim(adjoint(sp_ref)) == dim(b11) + dim(b22) + dim(b33)
     @test BlockTensorKit._contract_cost_dim(spzeros(Float64, W)) == 0
     @test BlockTensorKit._contract_cost_dim(d_ref) == dim(d_ref)
+    @test BlockTensorKit._contract_cost_dim(TensorKit.AdjointTensorMap(d_ref)) == dim(d_ref)
 end

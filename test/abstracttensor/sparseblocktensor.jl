@@ -350,6 +350,9 @@ end
         diag_inds = BlockTensorKit.diagonalentries(ts)
         @test all(I -> dim(eachspace(ts)[I]) > 0, diag_inds)
         @test BlockTensorKit.storeentries!(spzeros(Float64, Wdiag), diag_inds) isa SparseBlockTensorMap
+        @test Set(nonzero_keys(BlockTensorKit.storeentries!(spzeros(Float64, Wdiag), in(diag_inds)))) == diag_inds
+        @test Set(nonzero_keys(BlockTensorKit.storeentries!(spzeros(Float64, Wdiag), in(Set{Any}(diag_inds))))) == diag_inds
+        @test isempty(nonzero_keys(BlockTensorKit.storeentries!(spzeros(Float64, Wdiag), in(BitSet([1])))))
         if codomain(Wdiag) ≿ domain(Wdiag)
             @test Set(nonzero_keys(TensorKit.isometry!(spzeros(Float64, Wdiag)))) == diag_inds
         end
