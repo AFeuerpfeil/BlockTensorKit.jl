@@ -246,6 +246,40 @@ end
     norm(dx, 2)
     @test @allocated(norm(sx, 2)) == 0
     @test @allocated(norm(dx, 2)) == 0
+
+    # VI.add!(ty, tx, 0, β) must not densify sparse ty or leak NaNs from tx
+    sx_nan = deepcopy(sx)
+    for v in nonzero_values(sx_nan)
+        fill!(v.data, NaN)
+    end
+    sy_keys = Set(nonzero_keys(sy))
+    for α0 in (Zero(), 0.0)
+        for β in (Zero(), 0.0, One(), 1.0, -1, 2.0 + 0.0im)
+            ty = deepcopy(sy)
+            @test add!(ty, sx_nan, α0, β) === ty
+            if iszero(β)
+                @test nonzero_length(ty) == 0
+                @test iszero(norm(ty))
+            else
+                @test Set(nonzero_keys(ty)) == sy_keys
+                @test convert(TensorMap, ty) ≈ scale(convert(TensorMap, sy), β)
+            end
+            @test !any(isnan, convert(TensorMap, ty).data)
+        end
+        # Also test dense tx into sparse ty and NaN in ty with β == 0
+        ty_nan = deepcopy(sy)
+        for v in nonzero_values(ty_nan)
+            fill!(v.data, NaN)
+        end
+        @test add!(ty_nan, dx, α0, 0.0) === ty_nan
+        @test nonzero_length(ty_nan) == 0
+        @test !any(isnan, convert(TensorMap, ty_nan).data)
+
+        ty_from_dense = deepcopy(sy)
+        @test add!(ty_from_dense, dx, α0, 2.0) === ty_from_dense
+        @test Set(nonzero_keys(ty_from_dense)) == sy_keys
+        @test convert(TensorMap, ty_from_dense) ≈ scale(convert(TensorMap, sy), 2.0)
+    end
 end
 
 # Custom sparse AbstractBlockTensorMap without a `.data` field whose `nonzero_values`

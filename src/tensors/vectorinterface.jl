@@ -49,6 +49,10 @@ function VI.add!(ty::AbstractBlockTensorMap, tx::AbstractBlockTensorMap, α::Num
     TC = scalartype(ty)
     α′ = _norm_alpha(TC, α)
     β′ = _norm_beta(TC, β)
+    if iszero(α′)
+        iszero(β′) ? zerovector!(ty) : (isone(β′) || scale!(ty, β′))
+        return ty
+    end
     _scale_untouched!(ty, tx, β′)
     if iszero(β′)
         for (I, v) in nonzero_pairs(tx)
