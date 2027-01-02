@@ -370,4 +370,12 @@ end
     @test BlockTensorKit._contract_cost_dim(spzeros(Float64, W)) == 0
     @test BlockTensorKit._contract_cost_dim(d_ref) == dim(d_ref)
     @test BlockTensorKit._contract_cost_dim(TensorKit.AdjointTensorMap(d_ref)) == dim(d_ref)
+
+    # increasemulindex! on SparseBlockTensorMap (missing + existing keys, untyped signature)
+    C_inc = spzeros(Float64, W)
+    BlockTensorKit.increasemulindex!(C_inc, b11, b11, 2.0, One(), I11)
+    @test C_inc[I11] ≈ 2.0 * (b11 * b11)
+    BlockTensorKit.increasemulindex!(C_inc, b11, b11, 3.0, 0.5, I11)
+    @test C_inc[I11] ≈ 4.0 * (b11 * b11)
+    @test nonzero_length(C_inc) == 1
 end

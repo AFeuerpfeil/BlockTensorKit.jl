@@ -407,9 +407,18 @@ end
 
 # Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion when callers infer `α::Any` or Unions.
 @noinline function increasemulindex!(C, A, B, α, β, I, allocator = nothing)
-    return if haskey(C, I)
+    if C isa SparseBlockTensorMap
+        existing = get(C.data, I, nothing)
+        if existing !== nothing
+            w = _mul!!(existing, A, B, α, β)
+            w === existing || (C.data[I] = w)
+            return C
+        end
+    elseif haskey(C, I)
         C[I] = _mul!!(C[I], A, B, α, β)
-    elseif istemp(C)
+        return C
+    end
+    return if istemp(C)
         _set_newblock!(C, I, allocator) do b
             _mul!!(b, A, B, α, Zero())
         end

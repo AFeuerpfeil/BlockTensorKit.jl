@@ -79,17 +79,32 @@ Base.getindex(iter::TK.SubblockIterator{<:AbstractBlockTensorMap}, i::Int) =
 Base.getindex(iter::TK.SubblockIterator{<:AbstractBlockTensorMap}, f::Tuple{FusionTree, FusionTree}) =
     _subblock(iter.t, last(iter.structure), f)
 
+@inline function _lookup_entry(entries::Dict, I)
+    return get(entries, I, nothing)
+end
+@inline function _lookup_entry(entries::SparseTensorArray, I)
+    return get(entries.data, I, nothing)
+end
+@inline function _lookup_entry(entries, I)
+    return haskey(entries, I) ? entries[I] : nothing
+end
+
 function _block(t::AbstractBlockTensorMap, entries, c::Sector)
     sectortype(t) == typeof(c) || throw(SectorMismatch())
     rowdims = _blockdims(codomain(t), c)
     coldims = _blockdims(domain(t), c)
     allblocks = Matrix{_blockeltype(typeof(t))}(undef, length(rowdims), length(coldims))
     for (k, I) in enumerate(eachindex(IndexCartesian(), t))
-        allblocks[k] = if !issparse(t) || haskey(entries, I)
-            getblock(entries[I], c)
+        allblocks[k] = if issparse(t)
+            entry = _lookup_entry(entries, I)
+            if entry !== nothing
+                getblock(entry, c)
+            else
+                i, j = Tuple(CartesianIndices(allblocks)[k])
+                zeroblock(eltype(t), rowdims[i], coldims[j])
+            end
         else
-            i, j = Tuple(CartesianIndices(allblocks)[k])
-            zeroblock(eltype(t), rowdims[i], coldims[j])
+            getblock(entries[I], c)
         end
     end
     return mortar(allblocks, rowdims, coldims)
@@ -104,8 +119,14 @@ function _subblock(t::AbstractBlockTensorMap, entries, (f₁, f₂)::Tuple{Fusio
     subblocks = map(eachindex(IndexCartesian(), t)) do I
         V = W[I]
         sz = (dims(codomain(V), f₁.uncoupled)..., dims(domain(V), f₂.uncoupled)...)
-        if prod(sz) == 0 || (issparse(t) && !haskey(entries, I))
+        if prod(sz) == 0
             return sreshape(StridedView(zerovector!(similar(storagetype(t), prod(sz)))), sz)
+        elseif issparse(t)
+            entry = _lookup_entry(entries, I)
+            if entry === nothing
+                return sreshape(StridedView(zerovector!(similar(storagetype(t), prod(sz)))), sz)
+            end
+            return getsubblock(entry, (f₁, f₂))
         else
             return getsubblock(entries[I], (f₁, f₂))
         end
@@ -173,10 +194,11 @@ function _release_blockview_for!(t::AbstractBlockTensorMap, b::BlockMatrix)
     entries = parent(t)
     blks = b.blocks
     for (k, I) in enumerate(eachindex(IndexCartesian(), t))
-        if !issparse(t) || haskey(entries, I)
-            _release_blockview_for!(entries[I], blks[k])
+        if issparse(t)
+            entry = _lookup_entry(entries, I)
+            entry !== nothing ? _release_blockview_for!(entry, blks[k]) : _tk_release_blockview!(blks[k])
         else
-            _tk_release_blockview!(blks[k])
+            _release_blockview_for!(entries[I], blks[k])
         end
     end
     return nothing
@@ -193,21 +215,27 @@ function _blockview_impl(t::AbstractBlockTensorMap, c::Sector)
     nfilled = 0
     try
         for (k, I) in enumerate(inds)
-            allblocks[k] = if !issparse(t) || haskey(entries, I)
-                _tk_blockview(entries[I], c)
+            allblocks[k] = if issparse(t)
+                entry = _lookup_entry(entries, I)
+                if entry !== nothing
+                    _tk_blockview(entry, c)
+                else
+                    i, j = Tuple(cart_blocks[k])
+                    _zeroblockview(eltype(t), rowdims[i], coldims[j])
+                end
             else
-                i, j = Tuple(cart_blocks[k])
-                _zeroblockview(eltype(t), rowdims[i], coldims[j])
+                _tk_blockview(entries[I], c)
             end
             nfilled = k
         end
     catch
         for k in nfilled:-1:1
             I = inds[k]
-            if !issparse(t) || haskey(entries, I)
-                _release_blockview_for!(entries[I], allblocks[k])
+            if issparse(t)
+                entry = _lookup_entry(entries, I)
+                entry !== nothing ? _release_blockview_for!(entry, allblocks[k]) : _tk_release_blockview!(allblocks[k])
             else
-                _tk_release_blockview!(allblocks[k])
+                _release_blockview_for!(entries[I], allblocks[k])
             end
         end
         rethrow()
