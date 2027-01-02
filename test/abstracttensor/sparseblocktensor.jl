@@ -59,6 +59,11 @@ end
         @test norm(t1) ≠ 0
         @test norm(t2) ≠ 0
         @test norm(t3) ≠ 0
+
+        s1 = sprand(MersenneTwister(1234), T, W1, 0.5)
+        s2 = sprand(MersenneTwister(1234), T, W1, 0.5)
+        @test s1 == s2
+        @test Set(nonzero_keys(s1)) == Set(nonzero_keys(s2))
     end
 
     @testset "spzeros($T)" for T in scalartypes

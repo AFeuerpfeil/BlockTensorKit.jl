@@ -153,8 +153,8 @@ function sprand(
     TT = sparseblocktensormaptype(spacetype(V), numout(V), numin(V), T)
     t = TT(undef_blocks, V)
     @inbounds for I in eachindex(t)
-        if rand() < p
-            t[I] = rand!(rng, t[I])
+        if rand(rng) < p
+            t[I] = rand!(rng, newblock(t, I))
         end
     end
     return t
