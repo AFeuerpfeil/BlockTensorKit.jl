@@ -197,15 +197,43 @@ function storeentries!(t::SparseBlockTensorMap, keep = Returns(true))
     end
     return t
 end
+function storeentries!(t::SparseBlockTensorMap, inds::AbstractSet{<:CartesianIndex})
+    spaces = eachspace(t)
+    for I in inds
+        !haskey(t, I) && dim(spaces[I]) > 0 && (t[I] = zerovector!(newblock(t, I)))
+    end
+    return t
+end
+storeentries!(t::SparseBlockTensorMap, keep::Base.Fix2{typeof(in), <:AbstractSet}) =
+    storeentries!(t, keep.x)
+function _blockoffsets!(
+        offs::Vector{Int}, P::ProductSumSpace{S, N}, carts::CartesianIndices{N}, c::Sector
+    ) where {S, N}
+    offs[1] = 0
+    @inbounds for (i, I) in enumerate(carts)
+        offs[i + 1] = offs[i] + blockdim(ProductSpace{S, N}(map(getindex, P.spaces, Tuple(I))), c)
+    end
+    return offs
+end
 # the entries that overlap the diagonal of a block, i.e. the ones `one!` writes nonzeros to
 function diagonalentries(t::SparseBlockTensorMap)
-    inds = reshape(collect(eachindex(IndexCartesian(), t)), :, prod(TT.getindices(size(t), domainind(t))))
-    entries = Set{eltype(inds)}()
+    entries = Set{CartesianIndex{ndims(t)}}()
+    cod, dom = codomain(t), domain(t)
+    cod_carts = CartesianIndices(TT.getindices(size(t), codomainind(t)))
+    dom_carts = CartesianIndices(TT.getindices(size(t), domainind(t)))
+    row_offs = Vector{Int}(undef, length(cod_carts) + 1)
+    col_offs = Vector{Int}(undef, length(dom_carts) + 1)
     for c in blocksectors(t)
-        rows = cumsum(pushfirst!(_blockdims(codomain(t), c), 0))
-        cols = cumsum(pushfirst!(_blockdims(domain(t), c), 0))
-        for j in axes(inds, 2), i in axes(inds, 1)
-            max(rows[i], cols[j]) < min(rows[i + 1], cols[j + 1]) && push!(entries, inds[i, j])
+        _blockoffsets!(row_offs, cod, cod_carts, c)
+        _blockoffsets!(col_offs, dom, dom_carts, c)
+        @inbounds for (j, Jdom) in enumerate(dom_carts)
+            c0, c1 = col_offs[j], col_offs[j + 1]
+            c0 < c1 || continue
+            for (i, Icod) in enumerate(cod_carts)
+                r0, r1 = row_offs[i], row_offs[i + 1]
+                r0 >= c1 && break
+                max(r0, c0) < min(r1, c1) && push!(entries, CartesianIndex(Icod, Jdom))
+            end
         end
     end
     return entries
@@ -216,7 +244,7 @@ Base.fill!(t::SparseBlockTensorMap, value::Number) =
 for f in (:(TK.one!), :(TK.isomorphism!), :(TK.isometry!))
     @eval function $f(t::SparseBlockTensorMap)
         diagonal = diagonalentries(t)
-        invoke($f, Tuple{AbstractTensorMap}, storeentries!(t, in(diagonal)))
+        invoke($f, Tuple{AbstractTensorMap}, storeentries!(t, diagonal))
         istemp(t) || filter!(in(diagonal) ∘ first, t.data)
         return t
     end
