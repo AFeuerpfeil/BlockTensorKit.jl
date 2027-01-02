@@ -463,3 +463,22 @@ end
     @test nonzero_length(tdst_from_dense) == length(td_src)
     @test tdst_from_dense[1, 1] !== td_src[1, 1]
 end
+
+@testset "sparse adjoint, real, imag preserve sparsity pattern" begin
+    Vh = SumSpace(ℂ^2, ℂ^1)
+    W = Vh ⊗ Vh ← Vh
+    ts = sprand(MersenneTwister(42), ComplexF64, W, 0.6)
+    td = BlockTensorMap(ts)
+    ta = adjoint(ts)
+    @test ta isa SparseBlockTensorMap
+    @test nonzero_length(ta) == nonzero_length(ts)
+    @test convert(TensorMap, ta) ≈ adjoint(convert(TensorMap, ts))
+
+    tr = real(ts)
+    ti = imag(ts)
+    @test tr isa SparseBlockTensorMap && ti isa SparseBlockTensorMap
+    @test Set(nonzero_keys(tr)) == Set(nonzero_keys(ts))
+    @test Set(nonzero_keys(ti)) == Set(nonzero_keys(ts))
+    @test convert(TensorMap, tr) ≈ real(convert(TensorMap, td))
+    @test convert(TensorMap, ti) ≈ imag(convert(TensorMap, td))
+end

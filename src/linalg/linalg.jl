@@ -509,6 +509,7 @@ for f in (:real, :imag)
         if isreal(sectortype(spacetype(t)))
             TT = Base.promote_op($f, eltype(t))
             t′ = similar(t, TT)
+            t′ isa SparseBlockTensorMap && sizehint!(t′.data, nonzero_length(t))
             @inbounds for (k, v) in nonzero_pairs(t)
                 t′[k] = $f(v)
             end

@@ -124,10 +124,16 @@ TensorKit.flip(S::SumSpace{CartesianSpace}) = SumSpace([flip(V) for V in S.space
 TensorKit.flip(S::SumSpace) = SumSpace([flip(V) for V in S.spaces]; dual = isdual(S))
 
 function TensorKit.hassector(S::SumSpace, s::Sector)
-    return mapreduce(v -> hassector(v, s), |, S.spaces; init = false)
+    for v in S.spaces
+        hassector(v, s) && return true
+    end
+    return false
 end
 function TensorKit.hassector(S::SumSpace, ::Trivial)
-    return mapreduce(v -> hassector(v, Trivial()), |, S.spaces; init = false)
+    for v in S.spaces
+        hassector(v, Trivial()) && return true
+    end
+    return false
 end
 
 TensorKit.sectors(S::SumSpace) = TensorKit._sectors(S, sectortype(S))

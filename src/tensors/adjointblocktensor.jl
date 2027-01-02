@@ -12,6 +12,7 @@ function Base.adjoint(t::AbstractBlockTensorMap)
     # ATT = AdjointTensorMap{T,spacetype(t),numin(t),numout(t),TT}
     if issparse(t)
         tdst = SparseBlockTensorMap{ATT}(undef_blocks, domain(t) ← codomain(t))
+        sizehint!(tdst.data, nonzero_length(t))
         for (I, v) in nonzero_pairs(t)
             J = permute_adjointindices(tdst, I)
             tdst[J] = adjoint(v)
