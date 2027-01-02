@@ -790,7 +790,8 @@ end
         bt_cpu_mixed = BlockTensorMap(entries_cpu, Vs ← V2h)
         @test !TensorKit._blockview_releasable(bt_cpu_mixed)
 
-        # A13: truncate_domain! / truncate_codomain! release dst_dense, src_dense, and SubArray parents
+        # A13: truncate_domain! / truncate_codomain! copy block-by-block without allocating
+        # a full `src_dense` buffer, while releasing `dst_dense` and every derived subview parent
         Vsrc = U1Space(0 => 4, 1 => 3)
         Vdst = U1Space(0 => 2, 1 => 2)
         tsrc_dom = BlockTensorMap(
@@ -805,8 +806,8 @@ end
         _TRUNC_FREED[] = 0
         _TRUNC_DERIVED_FREED[] = 0
         TensorKit.Factorizations.truncate_domain!(tdst_dom, tsrc_dom, inds)
-        @test _TRUNC_FREED[] == 4 # 2 sectors * (dst_dense + src_dense)
-        @test _TRUNC_DERIVED_FREED[] == 2 * (1 + 1 + 1) # 1 in copy_dense!, 1 in view(src_dense,:,I), 1 in copy_blocks!
+        @test _TRUNC_FREED[] == 2 # 2 sectors * dst_dense only (no src_dense alloc)
+        @test _TRUNC_DERIVED_FREED[] == 2 * (1 + 1 + 1) # src subview + dst_dense subview + copy_blocks!
 
         tsrc_cod = BlockTensorMap(
             fill(_TestTruncTM(Vsrc ← Vdst, TensorKit.SectorDict(U1Irrep(0) => randn(ComplexF64, 4, 2), U1Irrep(1) => randn(ComplexF64, 3, 2))), 1, 1),
@@ -819,8 +820,55 @@ end
         _TRUNC_FREED[] = 0
         _TRUNC_DERIVED_FREED[] = 0
         TensorKit.Factorizations.truncate_codomain!(tdst_cod, tsrc_cod, inds)
-        @test _TRUNC_FREED[] == 4
+        @test _TRUNC_FREED[] == 2 # 2 sectors * dst_dense only (no src_dense alloc)
         @test _TRUNC_DERIVED_FREED[] == 2 * (1 + 1 + 1)
+
+        # JLArrays allowscalar(false) for truncate_domain! / truncate_codomain! across index types
+        prev_scalar_tls_t = get(task_local_storage(), :ScalarIndexing, nothing)
+        prev_scalar_req_t = JLArrays.GPUArraysCore.requested_scalar_indexing[]
+        JLArrays.allowscalar(false)
+        try
+            Vtu = SumSpace(U1Space(0 => 3, 1 => 2), U1Space(0 => 2, 1 => 1))
+            for mk in (
+                    n -> 1:2,
+                    n -> [n, 1],
+                    n -> BitVector([i <= 2 for i in 1:n]),
+                    n -> Bool[i <= 2 for i in 1:n],
+                    n -> 1:2:n,
+                    n -> Colon(),
+                )
+                for s_cpu in (randn(ComplexF64, Vtu ← Vtu), randn(ComplexF64, Vtu ← Vtu)')
+                    s_j = adapt(JLVector{ComplexF64}, s_cpu)
+                    tinds = TensorKit.SectorDict(
+                        c => mk(blockdim(fuse(domain(s_cpu)), c)) for c in blocksectors(s_cpu)
+                    )
+                    Vtr = U1Space(
+                        c => (
+                            tinds[c] isa Colon ? blockdim(fuse(domain(s_cpu)), c) :
+                                (tinds[c] isa AbstractVector{Bool} ? count(tinds[c]) : length(tinds[c]))
+                        ) for c in blocksectors(s_cpu)
+                    )
+                    dst_dom_j = adapt(JLVector{ComplexF64}, zeros(ComplexF64, codomain(s_cpu) ← SumSpace(Vtr)))
+                    dst_dom_cpu = zeros(ComplexF64, codomain(s_cpu) ← SumSpace(Vtr))
+                    TensorKit.Factorizations.truncate_domain!(dst_dom_j, s_j, tinds)
+                    TensorKit.Factorizations.truncate_domain!(dst_dom_cpu, s_cpu, tinds)
+                    @test TensorMap(adapt(Vector{ComplexF64}, dst_dom_j)) ≈ TensorMap(dst_dom_cpu)
+
+                    dst_cod_j = adapt(JLVector{ComplexF64}, zeros(ComplexF64, SumSpace(Vtr) ← domain(s_cpu)))
+                    dst_cod_cpu = zeros(ComplexF64, SumSpace(Vtr) ← domain(s_cpu))
+                    TensorKit.Factorizations.truncate_codomain!(dst_cod_j, s_j, tinds)
+                    TensorKit.Factorizations.truncate_codomain!(dst_cod_cpu, s_cpu, tinds)
+                    @test TensorMap(adapt(Vector{ComplexF64}, dst_cod_j)) ≈ TensorMap(dst_cod_cpu)
+                end
+            end
+        finally
+            if prev_scalar_tls_t === nothing
+                delete!(task_local_storage(), :ScalarIndexing)
+            else
+                task_local_storage(:ScalarIndexing, prev_scalar_tls_t)
+            end
+            JLArrays.GPUArraysCore.requested_scalar_indexing[] = prev_scalar_req_t
+        end
     end
 
     # Mismatched sector supports in truncate_domain! / truncate_codomain!

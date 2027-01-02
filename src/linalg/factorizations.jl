@@ -253,7 +253,42 @@ for f! in (
         error("Blocktensors are incompatible with diagonal algorithm")
 end
 
-function TensorKit.Factorizations.truncate_domain!(tdst::AbstractBlockTensorMap, tsrc::AbstractBlockTensorMap, inds)
+@inline _normalize_trunc_inds(n::Int, ::Colon) = 1:n
+@inline _normalize_trunc_inds(::Int, I::AbstractVector{Bool}) = findall(I)
+@inline _normalize_trunc_inds(::Int, I) = I
+
+function _partition_block_inds(sel::AbstractUnitRange{Int}, r::AbstractUnitRange{Int})
+    lo = max(first(sel), first(r))
+    hi = min(last(sel), last(r))
+    lo > hi && return (1:0, 1:0)
+    off_d = first(sel) - 1
+    off_s = first(r) - 1
+    return ((lo - off_d):(hi - off_d), (lo - off_s):(hi - off_s))
+end
+function _partition_block_inds(sel, r::AbstractUnitRange{Int})
+    pos = findall(in(r), sel)
+    isempty(pos) && return (pos, pos)
+    return (pos, sel[pos] .- (first(r) - 1))
+end
+
+@inline function _copy_trunc_subblock!(dst_dense, r_dst, c_dst, a, r_src, c_src)
+    sv = view(a, r_src, c_src)
+    try
+        dv = view(dst_dense, r_dst, c_dst)
+        try
+            dv .= sv
+        finally
+            _release_subview!(dv, dst_dense)
+        end
+    finally
+        _release_subview!(sv, a)
+    end
+    return nothing
+end
+
+function _truncate_copy!(
+        tdst::AbstractBlockTensorMap, tsrc::AbstractBlockTensorMap, inds, ::Val{cod}
+    ) where {cod}
     for c in blocksectors(tdst)
         I = get(inds, c, nothing)
         @assert !isnothing(I)
@@ -263,17 +298,41 @@ function TensorKit.Factorizations.truncate_domain!(tdst::AbstractBlockTensorMap,
             try
                 dst_dense = similar_dense(dst_block)
                 try
-                    src_dense = similar_dense(src_block)
-                    try
-                        copy_dense!(src_dense, src_block)
-                        v = view(src_dense, :, I)
+                    if src_block isa AbstractBlockMatrix
+                        sel = _normalize_trunc_inds(size(src_block, cod ? 1 : 2), I)
+                        rowaxis, colaxis = axes(src_block)
+                        if cod
+                            for bi in blockaxes(src_block, 1)
+                                dst_idx, src_idx = _partition_block_inds(sel, rowaxis[bi])
+                                isempty(dst_idx) && continue
+                                for bj in blockaxes(src_block, 2)
+                                    a = view(src_block, bi, bj)
+                                    isempty(a) && continue
+                                    _copy_trunc_subblock!(
+                                        dst_dense, dst_idx, colaxis[bj], a, src_idx, :
+                                    )
+                                end
+                            end
+                        else
+                            for bj in blockaxes(src_block, 2)
+                                dst_idx, src_idx = _partition_block_inds(sel, colaxis[bj])
+                                isempty(dst_idx) && continue
+                                for bi in blockaxes(src_block, 1)
+                                    a = view(src_block, bi, bj)
+                                    isempty(a) && continue
+                                    _copy_trunc_subblock!(
+                                        dst_dense, rowaxis[bi], dst_idx, a, :, src_idx
+                                    )
+                                end
+                            end
+                        end
+                    else
+                        v = cod ? view(src_block, I, :) : view(src_block, :, I)
                         try
                             dst_dense .= v
                         finally
-                            _release_subview!(v, src_dense)
+                            _release_subview!(v, src_block)
                         end
-                    finally
-                        src_dense !== src_block && _tk_release_blockview!(src_dense)
                     end
                     # deal with the case where the output is not in-place
                     dst_dense === dst_block || copy_blocks!(dst_block, dst_dense)
@@ -289,39 +348,10 @@ function TensorKit.Factorizations.truncate_domain!(tdst::AbstractBlockTensorMap,
     end
     return tdst
 end
+
+function TensorKit.Factorizations.truncate_domain!(tdst::AbstractBlockTensorMap, tsrc::AbstractBlockTensorMap, inds)
+    return _truncate_copy!(tdst, tsrc, inds, Val(false))
+end
 function TensorKit.Factorizations.truncate_codomain!(tdst::AbstractBlockTensorMap, tsrc::AbstractBlockTensorMap, inds)
-    for c in blocksectors(tdst)
-        I = get(inds, c, nothing)
-        @assert !isnothing(I)
-        dst_block = _tk_blockview(tdst, c)
-        try
-            src_block = _tk_blockview(tsrc, c)
-            try
-                dst_dense = similar_dense(dst_block)
-                try
-                    src_dense = similar_dense(src_block)
-                    try
-                        copy_dense!(src_dense, src_block)
-                        v = view(src_dense, I, :)
-                        try
-                            dst_dense .= v
-                        finally
-                            _release_subview!(v, src_dense)
-                        end
-                    finally
-                        src_dense !== src_block && _tk_release_blockview!(src_dense)
-                    end
-                    # deal with the case where the output is not in-place
-                    dst_dense === dst_block || copy_blocks!(dst_block, dst_dense)
-                finally
-                    dst_dense !== dst_block && _tk_release_blockview!(dst_dense)
-                end
-            finally
-                _release_blockview_for!(tsrc, src_block)
-            end
-        finally
-            _release_blockview_for!(tdst, dst_block)
-        end
-    end
-    return tdst
+    return _truncate_copy!(tdst, tsrc, inds, Val(true))
 end
