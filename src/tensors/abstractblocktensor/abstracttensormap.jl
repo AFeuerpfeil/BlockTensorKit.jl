@@ -79,15 +79,8 @@ Base.getindex(iter::TK.SubblockIterator{<:AbstractBlockTensorMap}, i::Int) =
 Base.getindex(iter::TK.SubblockIterator{<:AbstractBlockTensorMap}, f::Tuple{FusionTree, FusionTree}) =
     _subblock(iter.t, last(iter.structure), f)
 
-@inline function _lookup_entry(entries::Dict, I)
-    return get(entries, I, nothing)
-end
-@inline function _lookup_entry(entries::SparseTensorArray, I)
-    return get(entries.data, I, nothing)
-end
-@inline function _lookup_entry(entries, I)
-    return haskey(entries, I) ? entries[I] : nothing
-end
+@inline _lookup_entry(entries::Dict, I) = get(entries, I, nothing)
+@inline _lookup_entry(entries, I) = haskey(entries, I) ? entries[I] : nothing
 
 function _block(t::AbstractBlockTensorMap, entries, c::Sector)
     sectortype(t) == typeof(c) || throw(SectorMismatch())

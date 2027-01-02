@@ -39,6 +39,8 @@ nonzero_values(A::SparseTensorArray) = values(A.data)
 nonzero_pairs(A::SparseTensorArray) = pairs(A.data)
 nonzero_length(A::SparseTensorArray) = length(A.data)
 
+@inline _lookup_entry(entries::SparseTensorArray, I) = get(entries.data, I, nothing)
+
 TensorKit.space(A::SparseTensorArray) = A.space
 TensorKit.codomain(A::SparseTensorArray) = codomain(space(A))
 TensorKit.domain(A::SparseTensorArray) = domain(space(A))
