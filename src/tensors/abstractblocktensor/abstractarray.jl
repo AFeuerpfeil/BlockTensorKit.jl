@@ -198,6 +198,8 @@ function Base.copy!(tdst::AbstractBlockTensorMap, tsrc::AbstractBlockTensorMap)
             if existing !== nothing
                 c = copy!(existing, value)
                 c === existing || (tdst.data[key] = c)
+            elseif istemp(tdst)
+                tdst.data[key] = copy!(newblock(tdst, key), value)
             elseif value isa AdjointTensorMap
                 if Base.promote_op(copy, typeof(value)) <: TT
                     tdst.data[key] = copy(value)

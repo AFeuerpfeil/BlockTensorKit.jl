@@ -1563,3 +1563,57 @@ end
         end
     end
 end
+
+@testset "copy! on temporary SparseBlockTensorMap (istemp guard & allocator balance)" begin
+    V = SumSpace(ℂ^2, ℂ^1)
+    W = V ← V
+    tsrc = spzeros(Float64, W)
+    tsrc[1, 1] = randn(Float64, eachspace(tsrc)[1, 1])
+    tsrc[2, 2] = randn(Float64, eachspace(tsrc)[2, 2])
+
+    # Empty temporary cannot insert missing blocks without an allocator; tensorfree! stays clean
+    buf1 = TensorOperations.BufferAllocator()
+    salloc1 = StrictTrackingAllocator(buf1)
+    tdst1 = TensorOperations.tensoralloc(typeof(tsrc), W, Val(true), salloc1)
+    try
+        @test_throws ArgumentError copy!(tdst1, tsrc)
+        @test isempty(nonzero_keys(tdst1))
+    finally
+        TensorOperations.tensorfree!(tdst1, salloc1)
+    end
+    @test _is_balanced(salloc1)
+    @test isempty(buf1)
+
+    # Partial temporary throws on first missing key without inserting untracked blocks
+    buf2 = TensorOperations.BufferAllocator()
+    salloc2 = StrictTrackingAllocator(buf2)
+    tdst2 = TensorOperations.tensoralloc(typeof(tsrc), W, Val(true), salloc2)
+    try
+        BlockTensorKit._set_newblock!(zerovector!, tdst2, CartesianIndex(1, 1), salloc2)
+        @test_throws ArgumentError copy!(tdst2, tsrc)
+        @test Set(nonzero_keys(tdst2)) == Set((CartesianIndex(1, 1),))
+    finally
+        TensorOperations.tensorfree!(tdst2, salloc2)
+    end
+    @test _is_balanced(salloc2)
+    @test isempty(buf2)
+
+    # Temporary that already owns all tsrc keys (plus an extra key) copies in-place cleanly
+    buf3 = TensorOperations.BufferAllocator()
+    salloc3 = StrictTrackingAllocator(buf3)
+    tdst3 = TensorOperations.tensoralloc(typeof(tsrc), W, Val(true), salloc3)
+    try
+        for I in (CartesianIndex(1, 1), CartesianIndex(2, 2), CartesianIndex(1, 2))
+            BlockTensorKit._set_newblock!(zerovector!, tdst3, I, salloc3)
+        end
+        @test copy!(tdst3, tsrc) === tdst3
+        @test tdst3[1, 1] == tsrc[1, 1]
+        @test tdst3[2, 2] == tsrc[2, 2]
+        @test iszero(norm(tdst3[1, 2]))
+        @test nonzero_length(tdst3) == 3
+    finally
+        TensorOperations.tensorfree!(tdst3, salloc3)
+    end
+    @test _is_balanced(salloc3)
+    @test isempty(buf3)
+end
