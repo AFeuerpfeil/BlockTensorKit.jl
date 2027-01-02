@@ -25,8 +25,12 @@ Remove the tensor entries of a blocktensor that have norm 0. Only applicable to 
 """
 function dropzeros!(t::AbstractBlockTensorMap)
     issparse(t) || return t
-    for (k, v) in nonzero_pairs(t)
-        iszero(norm(v)) && delete!(t, k)
+    if t isa SparseBlockTensorMap
+        filter!(p -> !iszero(norm(last(p))), t.data)
+    else
+        for (k, v) in nonzero_pairs(t)
+            iszero(norm(v)) && delete!(t, k)
+        end
     end
     return t
 end
@@ -37,8 +41,16 @@ end
 Remove the tensor entries of a blocktensor that have norm `≤(tol)`.
 """
 function droptol!(t::AbstractBlockTensorMap, tol = eps(real(scalartype(t)))^(3 / 4))
-    for (k, v) in nonzero_pairs(t)
-        norm(v) ≤ tol && delete!(t, k)
+    if t isa SparseBlockTensorMap
+        filter!(p -> !(norm(last(p)) ≤ tol), t.data)
+    elseif t isa BlockTensorMap
+        for v in parent(t)
+            norm(v) ≤ tol && zerovector!(v)
+        end
+    else
+        for (k, v) in nonzero_pairs(t)
+            norm(v) ≤ tol && delete!(t, k)
+        end
     end
     return t
 end

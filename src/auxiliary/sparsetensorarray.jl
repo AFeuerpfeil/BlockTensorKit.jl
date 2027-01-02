@@ -117,11 +117,10 @@ function _deletemissing!(A::SparseTensorArray, inds::Tuple, v)
         end
     else
         maps = map(_invert_index, size(A), inds)
-        for J in collect(nonzero_keys(A))
+        filter!(A.data) do (J, _)
             rs = map(_dstrange, maps, J.I)
-            any(isempty, rs) && continue
-            any(P -> haskey(v, CartesianIndex(P)), Iterators.product(rs...)) && continue
-            delete!(A, J)
+            any(isempty, rs) && return true
+            return any(P -> haskey(v, CartesianIndex(P)), Iterators.product(rs...))
         end
     end
     return A

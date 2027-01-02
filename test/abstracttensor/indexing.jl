@@ -178,6 +178,17 @@ end
     t[1:2, :, :] = spzeros(Float64, Vh ⊗ Vh ⊗ Vh)[1:2, :, :]
     @test nonzero_length(t) == 9
     @test all(I -> I[1] == 3, nonzero_keys(t))
+
+    # _deletemissing! filter! branch (length(v) > nonzero_length(A))
+    t_sparse = spzeros(Float64, Vh ⊗ Vh ⊗ Vh)
+    t_sparse[1, 1, 1] = rand(eachspace(t_sparse)[1, 1, 1])
+    t_sparse[2, 2, 2] = rand(eachspace(t_sparse)[2, 2, 2])
+    t_sparse[3, 3, 3] = rand(eachspace(t_sparse)[3, 3, 3])
+    v_sub = spzeros(Float64, Vh ⊗ Vh ⊗ Vh)[1:2, :, :]
+    v_sub[1, 1, 1] = rand(eachspace(v_sub)[1, 1, 1])
+    @test length(v_sub) > nonzero_length(t_sparse)
+    t_sparse[1:2, :, :] = v_sub
+    @test Set(nonzero_keys(t_sparse)) == Set((CartesianIndex(1, 1, 1), CartesianIndex(3, 3, 3)))
 end
 
 @testset "copyto! on the parent array" begin
