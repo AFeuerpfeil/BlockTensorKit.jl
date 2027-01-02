@@ -272,16 +272,18 @@ function _partition_block_inds(sel, r::AbstractUnitRange{Int})
 end
 
 @inline function _copy_trunc_subblock!(dst_dense, r_dst, c_dst, a, r_src, c_src)
+    abase = a isa SubArray ? parent(a) : a
+    dst_base = dst_dense isa SubArray ? parent(dst_dense) : dst_dense
     sv = view(a, r_src, c_src)
     try
         dv = view(dst_dense, r_dst, c_dst)
         try
             dv .= sv
         finally
-            _release_subview!(dv, dst_dense)
+            _release_subview!(dv, dst_base)
         end
     finally
-        _release_subview!(sv, a)
+        _release_subview!(sv, abase)
     end
     return nothing
 end
@@ -327,11 +329,12 @@ function _truncate_copy!(
                             end
                         end
                     else
+                        src_base = src_block isa SubArray ? parent(src_block) : src_block
                         v = cod ? view(src_block, I, :) : view(src_block, :, I)
                         try
                             dst_dense .= v
                         finally
-                            _release_subview!(v, src_block)
+                            _release_subview!(v, src_base)
                         end
                     end
                     # deal with the case where the output is not in-place

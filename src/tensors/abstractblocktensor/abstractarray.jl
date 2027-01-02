@@ -190,7 +190,7 @@ function Base.copy(t::AbstractBlockTensorMap)
 end
 function Base.copy!(tdst::AbstractBlockTensorMap, tsrc::AbstractBlockTensorMap)
     space(tdst) == space(tsrc) || throw(SpaceMismatch("$(space(tdst)) ≠ $(space(tsrc))"))
-    if issparse(tdst)
+    if tdst isa SparseBlockTensorMap
         TT = eltype(tdst)
         sizehint!(tdst.data, max(length(tdst.data), nonzero_length(tsrc)))
         @inbounds for (key, value) in nonzero_pairs(tsrc)
@@ -199,8 +199,11 @@ function Base.copy!(tdst::AbstractBlockTensorMap, tsrc::AbstractBlockTensorMap)
                 c = copy!(existing, value)
                 c === existing || (tdst.data[key] = c)
             elseif value isa AdjointTensorMap
-                v = copy(value)
-                tdst.data[key] = v isa TT ? v : copy!(newblock(tdst, key), value)
+                if Base.promote_op(copy, typeof(value)) <: TT
+                    tdst.data[key] = copy(value)
+                else
+                    tdst.data[key] = copy!(newblock(tdst, key), value)
+                end
             elseif value isa TT
                 tdst.data[key] = copy(value)
             else

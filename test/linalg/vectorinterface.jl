@@ -242,4 +242,84 @@ end
         @test norm(sx_big, p) ≈ norm(convert(TensorMap, sx_big), p)
         @test norm(dx_big, p) ≈ norm(convert(TensorMap, dx_big), p)
     end
+    norm(sx, 2)
+    norm(dx, 2)
+    @test @allocated(norm(sx, 2)) == 0
+    @test @allocated(norm(dx, 2)) == 0
+end
+
+# Custom sparse AbstractBlockTensorMap without a `.data` field whose `nonzero_values`
+# returns an `Iterators.flatten` lacking `HasLength` (mirrors `MPSKit.JordanMPOTensor`).
+struct _TestCustomSparseBTM{TT <: TensorMap{Float64, ComplexSpace, 1, 1}, S <: IndexSpace} <:
+    AbstractBlockTensorMap{Float64, S, 1, 1}
+    space::BlockTensorKit.TensorMapSumSpace{S, 1, 1}
+    entries::Dict{CartesianIndex{2}, TT}
+    extra::Tuple{CartesianIndex{2}, TT}
+end
+Base.eltype(::Type{<:_TestCustomSparseBTM{TT}}) where {TT} = TT
+VectorInterface.scalartype(::Type{<:_TestCustomSparseBTM{TT}}) where {TT} = scalartype(TT)
+TensorKit.space(t::_TestCustomSparseBTM) = t.space
+BlockTensorKit.issparse(::_TestCustomSparseBTM) = true
+BlockTensorKit.nonzero_length(t::_TestCustomSparseBTM) = length(t.entries) + 1
+BlockTensorKit.nonzero_keys(t::_TestCustomSparseBTM) =
+    Iterators.flatten((keys(t.entries), (t.extra[1],)))
+BlockTensorKit.nonzero_values(t::_TestCustomSparseBTM) =
+    Iterators.flatten((values(t.entries), (v for v in (t.extra[2],))))
+BlockTensorKit.nonzero_pairs(t::_TestCustomSparseBTM) =
+    Iterators.flatten((pairs(t.entries), (t.extra,)))
+function Base.haskey(t::_TestCustomSparseBTM, I::CartesianIndex{2})
+    return I == t.extra[1] || haskey(t.entries, I)
+end
+function Base.getindex(t::_TestCustomSparseBTM, I::CartesianIndex{2})
+    I == t.extra[1] && return t.extra[2]
+    return t.entries[I]
+end
+function Base.getindex(t::_TestCustomSparseBTM, i::Int, j::Int)
+    return t[CartesianIndex(i, j)]
+end
+function Base.setindex!(t::_TestCustomSparseBTM, v::AbstractTensorMap, I::CartesianIndex{2})
+    I == t.extra[1] ? copy!(t.extra[2], v) : (t.entries[I] = v)
+    return t
+end
+
+@testset "Custom sparse AbstractBlockTensorMap without .data and Flatten nonzero_values" begin
+    Vs = SumSpace(ℂ^2, ℂ^1, ℂ^2)
+    W = Vs ← Vs
+    TT = TensorMap{Float64, ComplexSpace, 1, 1, Vector{Float64}}
+    I11 = CartesianIndex(1, 1)
+    I22 = CartesianIndex(2, 2)
+    I33 = CartesianIndex(3, 3)
+    b11 = TensorMap(randn(2, 2), ℂ^2 ← ℂ^2)
+    b22 = TensorMap(randn(1, 1), ℂ^1 ← ℂ^1)
+    b33 = TensorMap(randn(2, 2), ℂ^2 ← ℂ^2)
+    c1 = _TestCustomSparseBTM(W, Dict(I11 => b11, I22 => b22), (I33, b33))
+    c2 = _TestCustomSparseBTM(W, Dict(I11 => copy(b11), I22 => copy(b22)), (I33, copy(b33)))
+    c_diff = _TestCustomSparseBTM(W, Dict(I11 => 2 * b11, I22 => b22), (I33, b33))
+
+    sp_ref = SparseBlockTensorMap{TT}(undef, W)
+    sp_ref[I11] = copy(b11)
+    sp_ref[I22] = copy(b22)
+    sp_ref[I33] = copy(b33)
+    d_ref = BlockTensorMap(sp_ref)
+
+    @test Base.IteratorSize(nonzero_values(c1)) === Base.SizeUnknown()
+    for p in (1, 2, Inf)
+        @test norm(c1, p) ≈ norm(sp_ref, p)
+    end
+    @test c1 == c2
+    @test c1 == sp_ref
+    @test sp_ref == c1
+    @test c1 == d_ref
+    @test c1 != c_diff
+    @test sp_ref != c_diff
+    @test inner(c1, c2) ≈ inner(sp_ref, sp_ref)
+    @test inner(c1, sp_ref) ≈ inner(sp_ref, sp_ref)
+    @test inner(sp_ref, c1) ≈ inner(sp_ref, sp_ref)
+    @test inner(c1, d_ref) ≈ inner(d_ref, d_ref)
+    c_dst = _TestCustomSparseBTM(W, Dict(I11 => zero(b11), I22 => zero(b22)), (I33, zero(b33)))
+    copy!(c_dst, c1)
+    @test c_dst == c1
+    c_dst2 = _TestCustomSparseBTM(W, Dict(I11 => zero(b11), I22 => zero(b22)), (I33, zero(b33)))
+    copy!(c_dst2, sp_ref)
+    @test c_dst2 == sp_ref
 end

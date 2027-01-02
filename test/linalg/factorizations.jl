@@ -823,6 +823,22 @@ end
         @test _TRUNC_FREED[] == 2 # 2 sectors * dst_dense only (no src_dense alloc)
         @test _TRUNC_DERIVED_FREED[] == 2 * (1 + 1 + 1)
 
+        # SubArray subblock over a live tracked parent must NOT release that parent
+        sub_parent_freed = Ref(0)
+        sub_parent = _TestTrackedMat(randn(ComplexF64, 4, 4), sub_parent_freed, :live_parent)
+        a_sub = view(sub_parent, 1:2, 1:2)
+        dst_buf = _TestTruncMat(zeros(ComplexF64, 2, 2), :dense_tmp)
+        dst_sub_parent_freed = Ref(0)
+        dst_sub_parent = _TestTrackedMat(zeros(ComplexF64, 2, 2), dst_sub_parent_freed, :live_dst)
+        dst_sub = view(dst_sub_parent, 1:2, 1:2)
+        BlockTensorKit._copy_trunc_subblock!(dst_buf, 1:2, 1:2, a_sub, 1:2, 1:2)
+        @test sub_parent_freed[] == 0
+        @test dst_buf.data ≈ sub_parent.data[1:2, 1:2]
+        BlockTensorKit._copy_trunc_subblock!(dst_sub, 1:2, 1:2, a_sub, 1:2, 1:2)
+        @test sub_parent_freed[] == 0
+        @test dst_sub_parent_freed[] == 0
+        @test dst_sub_parent.data ≈ sub_parent.data[1:2, 1:2]
+
         # JLArrays allowscalar(false) for truncate_domain! / truncate_codomain! across index types
         prev_scalar_tls_t = get(task_local_storage(), :ScalarIndexing, nothing)
         prev_scalar_req_t = JLArrays.GPUArraysCore.requested_scalar_indexing[]

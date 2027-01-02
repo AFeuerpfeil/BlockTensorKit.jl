@@ -312,8 +312,11 @@ function _flat_block_mul!(C, A, adjA, B, adjB, α_raw, allocator = nothing)
         return C
     end
     mC, _ = _mat_dims(C)
-    _flat_sparse_to_sparse_mul!(C, entriesA, entriesB, mC, α, allocator)
-    return C
+    if C isa SparseBlockTensorMap
+        _flat_sparse_to_sparse_mul!(C, entriesA, entriesB, mC, α, allocator)
+        return C
+    end
+    return _generic_block_mul!(C, A, adjA, B, adjB, α, allocator)
 end
 
 struct _SelectKey{P}
@@ -455,15 +458,20 @@ end
 function LinearAlgebra.norm(tA::AbstractBlockTensorMap, p::Real = 2)
     vals = nonzero_values(tA)
     isempty(vals) && return norm(zero(scalartype(tA)), p)
-    return LinearAlgebra.norm(Iterators.map(Base.Fix2(norm, p), vals), p)
+    if Base.IteratorSize(vals) isa Union{Base.HasLength, Base.HasShape}
+        return LinearAlgebra.norm(Iterators.map(Base.Fix2(norm, p), vals), p)
+    end
+    return LinearAlgebra.norm(map(Base.Fix2(norm, p), collect(vals)), p)
 end
 
 function Base.:(==)(t1::AbstractBlockTensorMap, t2::AbstractBlockTensorMap)
     space(t1) == space(t2) || return false
     @inbounds for (I, v1) in nonzero_pairs(t1)
-        if issparse(t2)
+        if t2 isa SparseBlockTensorMap
             v2 = get(t2.data, I, nothing)
             (v2 === nothing ? iszero(norm(v1)) : v1 == v2) || return false
+        elseif issparse(t2)
+            (haskey(t2, I) ? v1 == t2[I] : iszero(norm(v1))) || return false
         else
             v1 == t2[I] || return false
         end

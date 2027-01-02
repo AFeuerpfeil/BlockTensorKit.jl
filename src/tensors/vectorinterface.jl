@@ -107,14 +107,26 @@ function VI.inner(x::AbstractBlockTensorMap, y::AbstractBlockTensorMap)
     # only entries that are nonzero in both contribute: probe the larger with the smaller
     if issparse(x) && issparse(y)
         if nonzero_length(x) <= nonzero_length(y)
-            for (I, v) in nonzero_pairs(x)
-                w = get(y.data, I, nothing)
-                w === nothing || (s += inner(v, w))
+            if y isa SparseBlockTensorMap
+                for (I, v) in nonzero_pairs(x)
+                    w = get(y.data, I, nothing)
+                    w === nothing || (s += inner(v, w))
+                end
+            else
+                for (I, v) in nonzero_pairs(x)
+                    haskey(y, I) && (s += inner(v, y[I]))
+                end
             end
         else
-            for (I, w) in nonzero_pairs(y)
-                v = get(x.data, I, nothing)
-                v === nothing || (s += inner(v, w))
+            if x isa SparseBlockTensorMap
+                for (I, w) in nonzero_pairs(y)
+                    v = get(x.data, I, nothing)
+                    v === nothing || (s += inner(v, w))
+                end
+            else
+                for (I, w) in nonzero_pairs(y)
+                    haskey(x, I) && (s += inner(x[I], w))
+                end
             end
         end
         return s
