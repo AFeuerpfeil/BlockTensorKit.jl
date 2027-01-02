@@ -1617,3 +1617,27 @@ end
     @test _is_balanced(salloc3)
     @test isempty(buf3)
 end
+
+@testset "_block_contract! empty sparse C cost proxy avoids unnecessary copyC" begin
+    Vu = Vect[U1Irrep](0 => 2, 1 => 1) ⊞ Vect[U1Irrep](0 => 1, -1 => 2)
+    A = sprand(Float64, Vu ⊗ Vu ← Vu, 0.8)
+    B = sprand(Float64, Vu ← Vu ⊗ Vu, 0.8)
+    C = spzeros(Float64, Vu ⊗ Vu ← Vu ⊗ Vu)
+    pA, pB, pAB = ((1, 2), (3,)), ((1,), (2, 3)), ((3, 4), (1, 2))
+    Cref = TensorOperations.tensorcontract!(
+        convert(TensorMap, spzeros(Float64, space(C))),
+        convert(TensorMap, A), pA, false,
+        convert(TensorMap, B), pB, false,
+        pAB, 1.0, 0.0,
+        TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator(),
+    )
+    buf = TensorOperations.BufferAllocator()
+    salloc = StrictTrackingAllocator(buf)
+    @test TensorOperations.tensorcontract!(
+        C, A, pA, false, B, pB, false, pAB, 1.0, 0.0,
+        TensorOperations.DefaultBackend(), salloc,
+    ) === C
+    @test convert(TensorMap, C) ≈ Cref
+    @test salloc.allocs == 0
+    @test _is_balanced(salloc)
+end

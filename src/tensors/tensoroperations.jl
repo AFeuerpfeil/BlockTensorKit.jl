@@ -438,6 +438,7 @@ function _block_contract!(
 
     pA′, pB′, pA″, pB″, pAB′ = TK._contract_candidates(pA, pB, pAB)
     dA, dB, dC = _contract_cost_dim(A′), _contract_cost_dim(B′), _contract_cost_dim(C)
+    issparse(C) && nonzero_length(C) == 0 && dA > 0 && dB > 0 && (dC = min(dA, dB))
     TC = scalartype(C)
     αn = _norm_alpha(TC, α)
     βn = _norm_beta(TC, β)
