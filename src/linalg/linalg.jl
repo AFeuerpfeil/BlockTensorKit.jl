@@ -418,13 +418,14 @@ end
         C[I] = _mul!!(C[I], A, B, α, β)
         return C
     end
-    return if istemp(C)
+    if istemp(C)
         _set_newblock!(C, I, allocator) do b
             _mul!!(b, A, B, α, Zero())
         end
     else
         C[I] = _mul!!(nothing, A, B, α, β)
     end
+    return C
 end
 
 _mul!!(::Nothing, A, B, α::Number, β::Number) = scale!!(A * B, α)
