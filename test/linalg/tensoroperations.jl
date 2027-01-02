@@ -643,6 +643,7 @@ end
 
 @testset "Minimal specialization: flat mul!, zero-copy adjoint, mixed, GPU, dim & compose" begin
     using Adapt
+    using BlockArrays: mortar
     using JLArrays
     using VectorInterface: One, Zero
 
@@ -770,9 +771,18 @@ end
         @test convert(TensorMap, C64) ≈ Cd
     end
 
-    # GPU (JLArrays) flat mul! + zero-copy adjoint contraction (scalar indexing disallowed)
+    # GPU (JLArrays) flat mul! + zero-copy adjoint contraction + BlockMatrix copyto! (scalar indexing disallowed)
     @testset "JLArrays GPU-safe flat mul! and tensorcontract!" begin
         JLArrays.allowscalar(false)
+        M1 = JLMatrix(zeros(ComplexF64, 2, 3))
+        M2 = JLMatrix(zeros(ComplexF64, 2, 2))
+        M3 = JLMatrix(zeros(ComplexF64, 1, 3))
+        M4 = JLMatrix(zeros(ComplexF64, 1, 2))
+        BM = mortar(reshape([M1, M3, M2, M4], 2, 2))
+        src_jm = JLMatrix(reshape(ComplexF64.(1:15), 3, 5))
+        copyto!(BM, src_jm)
+        @test Array(mortar(Array.(BM.blocks))) == Array(src_jm)
+
         for (Va, Vb, Vc) in ((V1, V2, V3), (Vu, Vu', Vu))
             A_cpu = randn(ComplexF64, Va ⊗ Vb ← Vc)
             B_cpu = randn(ComplexF64, Va ⊗ Vb ← Va)

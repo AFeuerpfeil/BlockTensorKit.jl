@@ -16,7 +16,7 @@ function Base.copyto!(dest::BM, src::TA) where {T <: Number, TA <: AnyGPUMatrix{
     for block_index in Iterators.product(blockaxes(dest)...)
         indices = getindex.(axes(dest), block_index)
         dest_view = @view dest[block_index...]
-        dest_view .= src[indices...]
+        dest_view .= @view src[indices...]
     end
     return dest
 end
