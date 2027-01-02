@@ -67,6 +67,7 @@ end
 # Untyped arguments avoid Julia 1.13+ MethodTable backedge explosion when callers infer `α::Any`
 # or 3-arg Unions of BlockTensorMap / SparseBlockTensorMap / JordanMPOTensor.
 @inline function _can_flat_mul(C, A, B, α)::Bool
+    (C isa BlockTensorMap || C isa SparseBlockTensorMap) || return false
     TC = scalartype(C)
     return TC <: LinearAlgebra.BlasFloat &&
         scalartype(A) === TC &&
@@ -304,6 +305,9 @@ function _flat_block_mul!(C, A, adjA, B, adjB, α_raw, allocator = nothing)
         _flat_dense_mul!(flatC, flatA, flatB, α)
         return C
     end
+    if !(C isa BlockTensorMap || C isa SparseBlockTensorMap)
+        return _generic_block_mul!(C, A, adjA, B, adjB, α, allocator)
+    end
     entriesA = _pack_flat_entries(A, adjA, adjA)
     entriesB = _pack_flat_entries(B, !adjB, adjB)
     if C isa BlockTensorMap
@@ -312,11 +316,8 @@ function _flat_block_mul!(C, A, adjA, B, adjB, α_raw, allocator = nothing)
         return C
     end
     mC, _ = _mat_dims(C)
-    if C isa SparseBlockTensorMap
-        _flat_sparse_to_sparse_mul!(C, entriesA, entriesB, mC, α, allocator)
-        return C
-    end
-    return _generic_block_mul!(C, A, adjA, B, adjB, α, allocator)
+    _flat_sparse_to_sparse_mul!(C, entriesA, entriesB, mC, α, allocator)
+    return C
 end
 
 struct _SelectKey{P}
@@ -467,28 +468,55 @@ end
 
 function LinearAlgebra.norm(tA::AbstractBlockTensorMap, p::Real = 2)
     vals = nonzero_values(tA)
-    isempty(vals) && return norm(zero(scalartype(tA)), p)
-    if Base.IteratorSize(vals) isa Union{Base.HasLength, Base.HasShape}
+    if (tA isa SparseBlockTensorMap || !issparse(tA)) &&
+            Base.IteratorSize(vals) isa Union{Base.HasLength, Base.HasShape}
+        isempty(vals) && return norm(zero(scalartype(tA)), p)
         return LinearAlgebra.norm(Iterators.map(Base.Fix2(norm, p), vals), p)
     end
-    return LinearAlgebra.norm(map(Base.Fix2(norm, p), collect(vals)), p)
+    z = norm(zero(scalartype(tA)), p)
+    it = iterate(vals)
+    isnothing(it) && return z
+    norms = typeof(z)[]
+    sizehint!(norms, nonzero_length(tA))
+    while it !== nothing
+        v, state = it
+        push!(norms, norm(v, p))
+        it = iterate(vals, state)
+    end
+    return LinearAlgebra.norm(norms, p)
+end
+
+Base.@propagate_inbounds @inline function _eq_block(v1, t2, I)
+    if t2 isa SparseBlockTensorMap
+        v2 = get(t2.data, I, nothing)
+        return v2 === nothing ? iszero(norm(v1)) : v1 == v2
+    elseif issparse(t2)
+        return haskey(t2, I) ? v1 == t2[I] : iszero(norm(v1))
+    else
+        return v1 == t2[I]
+    end
 end
 
 function Base.:(==)(t1::AbstractBlockTensorMap, t2::AbstractBlockTensorMap)
     space(t1) == space(t2) || return false
-    @inbounds for (I, v1) in nonzero_pairs(t1)
-        if t2 isa SparseBlockTensorMap
-            v2 = get(t2.data, I, nothing)
-            (v2 === nothing ? iszero(norm(v1)) : v1 == v2) || return false
-        elseif issparse(t2)
-            (haskey(t2, I) ? v1 == t2[I] : iszero(norm(v1))) || return false
-        else
-            v1 == t2[I] || return false
+    if t1 isa SparseBlockTensorMap || !issparse(t1)
+        @inbounds for (I, v1) in nonzero_pairs(t1)
+            _eq_block(v1, t2, I) || return false
+        end
+    else
+        @inbounds for I in nonzero_keys(t1)
+            _eq_block(t1[I], t2, I) || return false
         end
     end
     if issparse(t1)
-        @inbounds for (I, v2) in nonzero_pairs(t2)
-            haskey(t1, I) || iszero(norm(v2)) || return false
+        if t2 isa SparseBlockTensorMap || !issparse(t2)
+            @inbounds for (I, v2) in nonzero_pairs(t2)
+                haskey(t1, I) || iszero(norm(v2)) || return false
+            end
+        else
+            @inbounds for I in nonzero_keys(t2)
+                haskey(t1, I) || iszero(norm(t2[I])) || return false
+            end
         end
     end
     return true
@@ -499,8 +527,14 @@ function LinearAlgebra.tr(t::AbstractBlockTensorMap)
         throw(SpaceMismatch("Trace of a tensor only exist when domain == codomain"))
     s = zero(scalartype(t)) * zero(TK.dimscalartype(sectortype(t)))
     cod, dom = codomainind(t), domainind(t)
-    @inbounds for (I, v) in nonzero_pairs(t)
-        TT.getindices(I.I, cod) == TT.getindices(I.I, dom) && (s += tr(v))
+    if t isa SparseBlockTensorMap || !issparse(t)
+        @inbounds for (I, v) in nonzero_pairs(t)
+            TT.getindices(I.I, cod) == TT.getindices(I.I, dom) && (s += tr(v))
+        end
+    else
+        @inbounds for I in nonzero_keys(t)
+            TT.getindices(I.I, cod) == TT.getindices(I.I, dom) && (s += tr(t[I]))
+        end
     end
     return s
 end

@@ -2,6 +2,7 @@ using Test
 using TensorKit
 using BlockTensorKit
 using BlockTensorKit: sprand
+using LinearAlgebra: mul!
 using VectorInterface
 
 Vtr = (
@@ -378,4 +379,208 @@ end
     @test BlockTensorKit.increasemulindex!(C_inc, b11, b11, 3.0, 0.5, I11) === C_inc
     @test C_inc[I11] ≈ 4.0 * (b11 * b11)
     @test nonzero_length(C_inc) == 1
+end
+
+# Lazy sparse AbstractBlockTensorMap whose iterators materialize fresh TensorMaps on demand
+# and count materializations / iterator invocations (mirrors lazy MPSKit.JordanMPOTensor).
+struct _TestLazySparseBTM{TT <: TensorMap{Float64, ComplexSpace, 1, 1}, S <: IndexSpace} <:
+    AbstractBlockTensorMap{Float64, S, 1, 1}
+    space::BlockTensorKit.TensorMapSumSpace{S, 1, 1}
+    stored::Dict{CartesianIndex{2}, Matrix{Float64}}
+    extra::Vector{Tuple{CartesianIndex{2}, Matrix{Float64}}}
+    mat_count::Base.RefValue{Int}
+    nzpairs_calls::Base.RefValue{Int}
+    nzkeys_calls::Base.RefValue{Int}
+    scale::Float64
+end
+function _TestLazySparseBTM(W, stored, extra; scale = 1.0)
+    TT = TensorMap{Float64, ComplexSpace, 1, 1, Vector{Float64}}
+    return _TestLazySparseBTM{TT, ComplexSpace}(W, stored, extra, Ref(0), Ref(0), Ref(0), scale)
+end
+function _reset_lazy_counts!(t::_TestLazySparseBTM)
+    t.mat_count[] = 0
+    t.nzpairs_calls[] = 0
+    t.nzkeys_calls[] = 0
+    return t
+end
+function _materialize_lazy_block(t::_TestLazySparseBTM, I::CartesianIndex{2}, m::Matrix{Float64})
+    t.mat_count[] += 1
+    return TensorMap(copy(m) .* t.scale, BlockTensorKit.eachspace(t)[I])
+end
+Base.eltype(::Type{<:_TestLazySparseBTM{TT}}) where {TT} = TT
+VectorInterface.scalartype(::Type{<:_TestLazySparseBTM{TT}}) where {TT} = Float64
+TensorKit.space(t::_TestLazySparseBTM) = t.space
+BlockTensorKit.issparse(::_TestLazySparseBTM) = true
+VectorInterface.zerovector!(t::_TestLazySparseBTM) = (empty!(t.stored); empty!(t.extra); t)
+BlockTensorKit.nonzero_length(t::_TestLazySparseBTM) = length(t.stored) + length(t.extra)
+function BlockTensorKit.nonzero_keys(t::_TestLazySparseBTM)
+    t.nzkeys_calls[] += 1
+    return Iterators.flatten((keys(t.stored), (first(p) for p in t.extra)))
+end
+function BlockTensorKit.nonzero_values(t::_TestLazySparseBTM)
+    return Iterators.flatten((
+        (_materialize_lazy_block(t, I, m) for (I, m) in t.stored),
+        (_materialize_lazy_block(t, I, m) for (I, m) in t.extra),
+    ))
+end
+function BlockTensorKit.nonzero_pairs(t::_TestLazySparseBTM)
+    t.nzpairs_calls[] += 1
+    return Iterators.flatten((
+        (I => _materialize_lazy_block(t, I, m) for (I, m) in t.stored),
+        (I => _materialize_lazy_block(t, I, m) for (I, m) in t.extra),
+    ))
+end
+function Base.haskey(t::_TestLazySparseBTM, I::CartesianIndex{2})
+    return haskey(t.stored, I) || any(p -> first(p) == I, t.extra)
+end
+function Base.getindex(t::_TestLazySparseBTM, I::CartesianIndex{2})
+    haskey(t.stored, I) && return _materialize_lazy_block(t, I, t.stored[I])
+    for (J, m) in t.extra
+        J == I && return _materialize_lazy_block(t, J, m)
+    end
+    throw(KeyError(I))
+end
+Base.getindex(t::_TestLazySparseBTM, i::Int, j::Int) = t[CartesianIndex(i, j)]
+function Base.setindex!(t::_TestLazySparseBTM, v::AbstractTensorMap, I::CartesianIndex{2})
+    for (idx, (J, _)) in enumerate(t.extra)
+        if J == I
+            t.extra[idx] = (J, Matrix(convert(Array, v)))
+            return t
+        end
+    end
+    t.stored[I] = Matrix(convert(Array, v))
+    return t
+end
+
+struct _TestLazyHasLenBTM <: AbstractBlockTensorMap{Float64, ComplexSpace, 1, 1}
+    inner::_TestLazySparseBTM{TensorMap{Float64, ComplexSpace, 1, 1, Vector{Float64}}, ComplexSpace}
+end
+Base.eltype(::Type{_TestLazyHasLenBTM}) = TensorMap{Float64, ComplexSpace, 1, 1, Vector{Float64}}
+VectorInterface.scalartype(::Type{_TestLazyHasLenBTM}) = Float64
+TensorKit.space(t::_TestLazyHasLenBTM) = t.inner.space
+BlockTensorKit.issparse(::_TestLazyHasLenBTM) = true
+BlockTensorKit.nonzero_length(t::_TestLazyHasLenBTM) = length(t.inner.stored)
+BlockTensorKit.nonzero_values(t::_TestLazyHasLenBTM) =
+    Iterators.map(kv -> _materialize_lazy_block(t.inner, kv[1], kv[2]), t.inner.stored)
+
+@testset "Lazy sparse AbstractBlockTensorMap avoids redundant materializations" begin
+    d = 2
+    Vs = SumSpace(ntuple(_ -> ℂ^d, 6)...)
+    W = Vs ← Vs
+    TT = TensorMap{Float64, ComplexSpace, 1, 1, Vector{Float64}}
+    storedA = Dict(
+        CartesianIndex(1, 1) => [1.0 2.0; 3.0 4.0],
+        CartesianIndex(2, 3) => [0.5 -1.0; 2.0 0.25],
+        CartesianIndex(4, 5) => [-1.5 0.5; 0.0 2.0],
+    )
+    extraA = [(CartesianIndex(6, 6), [2.0 0.0; -1.0 3.0])]
+    storedB_disj = Dict(
+        CartesianIndex(2, 1) => [1.0 0.0; 0.0 1.0],
+        CartesianIndex(4, 2) => [0.0 1.0; 1.0 0.0],
+    )
+    extraB_disj = [(CartesianIndex(2, 6), [1.0 1.0; -1.0 1.0])]
+    storedB_ov = Dict(
+        CartesianIndex(1, 1) => [0.0 1.0; -1.0 2.0],
+        CartesianIndex(2, 2) => [1.0 0.0; 0.0 1.0],
+    )
+    extraB_ov = [(CartesianIndex(4, 4), [3.0 0.0; 0.0 -1.0])]
+
+    A = _TestLazySparseBTM(W, storedA, extraA)
+    A2 = _TestLazySparseBTM(W, Dict(k => copy(v) for (k, v) in storedA), [(k, copy(v)) for (k, v) in extraA])
+    B_disj = _TestLazySparseBTM(W, storedB_disj, extraB_disj)
+    B_ov = _TestLazySparseBTM(W, storedB_ov, extraB_ov)
+
+    spA = SparseBlockTensorMap{TT}(undef, W)
+    for (I, m) in storedA
+        spA[I] = TensorMap(copy(m), BlockTensorKit.eachspace(spA)[I])
+    end
+    for (I, m) in extraA
+        spA[I] = TensorMap(copy(m), BlockTensorKit.eachspace(spA)[I])
+    end
+    spB_ov = SparseBlockTensorMap{TT}(undef, W)
+    for (I, m) in storedB_ov
+        spB_ov[I] = TensorMap(copy(m), BlockTensorKit.eachspace(spB_ov)[I])
+    end
+    for (I, m) in extraB_ov
+        spB_ov[I] = TensorMap(copy(m), BlockTensorKit.eachspace(spB_ov)[I])
+    end
+    dA = BlockTensorMap(spA)
+
+    # 1. _can_flat_mul / _flat_block_mul! early-reject unsupported C before packing A/B
+    C_lazy = _TestLazySparseBTM(W, Dict{CartesianIndex{2}, Matrix{Float64}}(), Tuple{CartesianIndex{2}, Matrix{Float64}}[])
+    @test !BlockTensorKit._can_flat_mul(C_lazy, A, B_ov, One())
+    @test BlockTensorKit._can_flat_mul(spA, A, B_ov, One())
+    @test BlockTensorKit._can_flat_mul(dA, A, B_ov, One())
+
+    _reset_lazy_counts!(A)
+    _reset_lazy_counts!(B_disj)
+    mul!(C_lazy, A, B_disj, 1.0, 0.0)
+    @test A.mat_count[] == 0 && A.nzpairs_calls[] == 0
+    @test B_disj.mat_count[] == 0 && B_disj.nzpairs_calls[] == 0
+
+    _reset_lazy_counts!(A)
+    _reset_lazy_counts!(B_disj)
+    BlockTensorKit._flat_block_mul!(C_lazy, A, false, B_disj, false, One())
+    @test A.mat_count[] == 0 && A.nzpairs_calls[] == 0
+    @test B_disj.mat_count[] == 0 && B_disj.nzpairs_calls[] == 0
+
+    _reset_lazy_counts!(A)
+    _reset_lazy_counts!(B_ov)
+    mul!(C_lazy, A, B_ov, 1.0, 0.0)
+    @test A.mat_count[] == 1 && A.nzpairs_calls[] == 0
+    @test B_ov.mat_count[] == 1 && B_ov.nzpairs_calls[] == 0
+    @test C_lazy[CartesianIndex(1, 1)] ≈ spA[CartesianIndex(1, 1)] * spB_ov[CartesianIndex(1, 1)]
+
+    # 2. norm streams to scalar norms in a single pass for SizeUnknown and custom HasLength
+    @test Base.IteratorSize(nonzero_values(A)) === Base.SizeUnknown()
+    for p in (-Inf, -2, 0, 0.5, 1, 2, 3, Inf)
+        _reset_lazy_counts!(A)
+        @test norm(A, p) ≈ norm(spA, p)
+        @test A.mat_count[] == nonzero_length(A)
+    end
+    A_big = _TestLazySparseBTM(W, storedA, extraA; scale = 1.0e200)
+    A_small = _TestLazySparseBTM(W, storedA, extraA; scale = 1.0e-200)
+    @test norm(A_big, 2) ≈ norm(scale(spA, 1.0e200), 2)
+    @test norm(A_small, 2) ≈ norm(scale(spA, 1.0e-200), 2)
+    A_empty = _TestLazySparseBTM(W, Dict{CartesianIndex{2}, Matrix{Float64}}(), Tuple{CartesianIndex{2}, Matrix{Float64}}[])
+    @test norm(A_empty, 2) === 0.0
+    @test A_empty.mat_count[] == 0
+
+    lhl = _TestLazyHasLenBTM(A)
+    @test Base.IteratorSize(nonzero_values(lhl)) isa Base.HasLength
+    _reset_lazy_counts!(A)
+    @test norm(lhl, 2) ≈ norm([norm(m, 2) for m in values(storedA)], 2)
+    @test A.mat_count[] == length(storedA)
+
+    # 3. == avoids rematerializing shared keys in the second sparse pass
+    _reset_lazy_counts!(A)
+    @test spA == A
+    @test A.mat_count[] == nonzero_length(A) && A.nzpairs_calls[] == 0 && A.nzkeys_calls[] == 1
+
+    _reset_lazy_counts!(A)
+    @test A == spA
+    @test A.mat_count[] == nonzero_length(A) && A.nzpairs_calls[] == 0 && A.nzkeys_calls[] == 1
+
+    _reset_lazy_counts!(A)
+    _reset_lazy_counts!(A2)
+    @test A == A2
+    @test A.mat_count[] == nonzero_length(A) && A.nzpairs_calls[] == 0
+    @test A2.mat_count[] == nonzero_length(A2) && A2.nzpairs_calls[] == 0
+
+    A_extra_zero = _TestLazySparseBTM(
+        W, storedA, vcat(extraA, [(CartesianIndex(3, 3), zeros(d, d))])
+    )
+    @test spA == A_extra_zero
+    @test A_extra_zero.mat_count[] == nonzero_length(A_extra_zero) && A_extra_zero.nzpairs_calls[] == 0
+
+    A_extra_nz = _TestLazySparseBTM(
+        W, storedA, vcat(extraA, [(CartesianIndex(3, 3), [1.0 0.0; 0.0 0.0])])
+    )
+    @test spA != A_extra_nz
+    @test A_extra_nz.mat_count[] == nonzero_length(A_extra_nz) && A_extra_nz.nzpairs_calls[] == 0
+
+    # 4. tr skips off-diagonal blocks on custom lazy sparse subtypes
+    _reset_lazy_counts!(A)
+    @test tr(A) ≈ tr(spA)
+    @test A.mat_count[] == 2 && A.nzpairs_calls[] == 0 && A.nzkeys_calls[] == 1
 end
