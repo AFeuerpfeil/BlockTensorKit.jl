@@ -343,3 +343,39 @@ end
     t = randisometry!(spzeros(Vu ⊗ Vu ← Vu))
     @test t' * t ≈ id(domain(t))
 end
+
+@testset "copy! on SparseBlockTensorMap preserves extra keys" begin
+    Vh = SumSpace(ℂ^2, ℂ^2)
+    W = Vh ← Vh
+    tsrc = spzeros(ComplexF64, W)
+    tsrc[1, 1] = randn(ComplexF64, eachspace(tsrc)[1, 1])
+    tsrc[2, 2] = randn(ComplexF64, eachspace(tsrc)[2, 2])
+
+    # copy into empty sparse tensor
+    tdst_empty = spzeros(ComplexF64, W)
+    @test copy!(tdst_empty, tsrc) === tdst_empty
+    @test tdst_empty == tsrc
+    @test tdst_empty[1, 1] !== tsrc[1, 1]
+
+    # copy into sparse tensor with an extra key and an overlapping key
+    extra_blk = randn(ComplexF64, eachspace(tsrc)[1, 2])
+    overlap_blk = randn(ComplexF64, eachspace(tsrc)[1, 1])
+    tdst = spzeros(ComplexF64, W)
+    tdst[1, 1] = overlap_blk
+    tdst[1, 2] = extra_blk
+    copy!(tdst, tsrc)
+    @test tdst[1, 1] == tsrc[1, 1]
+    @test tdst[1, 1] === overlap_blk
+    @test tdst[2, 2] == tsrc[2, 2]
+    @test tdst[2, 2] !== tsrc[2, 2]
+    @test tdst[1, 2] === extra_blk
+    @test nonzero_length(tdst) == 3
+
+    # copy from dense BlockTensorMap into sparse tensor
+    td_src = randn(ComplexF64, W)
+    tdst_from_dense = spzeros(ComplexF64, W)
+    copy!(tdst_from_dense, td_src)
+    @test tdst_from_dense == td_src
+    @test nonzero_length(tdst_from_dense) == length(td_src)
+    @test tdst_from_dense[1, 1] !== td_src[1, 1]
+end
