@@ -1654,38 +1654,49 @@ end
     @test isempty(buf)
 
     # Specifically verify the cost heuristic with dC = min(dA, dB) when C is empty:
-    # A (dA) is non-BLAS-contractable in order 1, while B (dB) is BLAS-contractable in order 3.
-    pA_n = ((1, 3), (2,))
+    # Vs has self-conjugate charge multiplicities so dim(eachspace(A2)[I]) == dim(eachspace(B3)[I]) identically.
+    # A2: (Vs ⊗ Vs) ← Vs, pA = ((1, 2), (3,)), conjA = false (BLAS-contractable in order 1 only)
+    # B3: (Vs ⊗ Vs) ← Vs', pB = ((3,), (1, 2)), conjB = false (BLAS-contractable in order 3 only)
+    # pAB = ((3, 4), (1, 2)) -> copyC = true in order 1, copyC = false in order 3.
+    # With dA == dB:
+    #   dC = 0              => memcost1 = dB == dA = memcost3 (tie picks order 1: copyB + copyC).
+    #   dC = min(dA, dB)>0  => memcost3 = dA < dB + dC = memcost1 (picks order 3: copyA only).
+    Vs = Vect[U1Irrep](0 => 2, 1 => 1, -1 => 1) ⊞ Vect[U1Irrep](0 => 1, 1 => 2, -1 => 2)
+    A2 = sprand(MersenneTwister(11), Float64, Vs ⊗ Vs ← Vs, 0.8)
+    B3 = spzeros(Float64, Vs ⊗ Vs ← Vs')
+    for (I, _) in nonzero_pairs(A2)
+        B3[I] = randn(MersenneTwister(100 + LinearIndices(A2)[I]), Float64, eachspace(B3)[I])
+    end
+    pA_n = ((1, 2), (3,))
     pB_n = ((3,), (1, 2))
     pAB_n = ((3, 4), (1, 2))
-    W_Cn = TensorOperations.tensorcontract_structure(A, pA_n, false, B, pB_n, true, pAB_n)
+    W_Cn = TensorOperations.tensorcontract_structure(A2, pA_n, false, B3, pB_n, false, pAB_n)
     Cn = spzeros(Float64, W_Cn)
     Cref_n = TensorOperations.tensorcontract!(
         convert(TensorMap, spzeros(Float64, W_Cn)),
-        convert(TensorMap, A), pA_n, false,
-        convert(TensorMap, B), pB_n, true,
+        convert(TensorMap, A2), pA_n, false,
+        convert(TensorMap, B3), pB_n, false,
         pAB_n, 1.0, 0.0,
         TensorOperations.DefaultBackend(), TensorOperations.DefaultAllocator(),
     )
-    # With dC = 0, memcost1 == memcost3 == dA (tie picks order 1 -> copyA + copyC).
-    # With dC = min(dA, dB) > 0, memcost3 == dA < memcost1 == dA + dC (picks order 3 -> copyA only, no copyC).
-    dA, dB = BlockTensorKit._contract_cost_dim(A), BlockTensorKit._contract_cost_dim(B)
+    dA, dB = BlockTensorKit._contract_cost_dim(A2), BlockTensorKit._contract_cost_dim(B3)
+    @test dA == dB && dA > 0
     dC = min(dA, dB)
     pA′, pB′, _, _, pAB′ = TensorKit._contract_candidates(pA_n, pB_n, pAB_n)
-    mc1_zero = BlockTensorKit._block_contract_memcost(dA, dB, 0, Cn, A, pA′, false, B, pB′, true, pAB_n)
-    mc3_zero = BlockTensorKit._block_contract_memcost(dB, dA, 0, Cn, B, reverse(pB′), true, A, reverse(pA′), false, pAB′)
-    mc1_proxy = BlockTensorKit._block_contract_memcost(dA, dB, dC, Cn, A, pA′, false, B, pB′, true, pAB_n)
-    mc3_proxy = BlockTensorKit._block_contract_memcost(dB, dA, dC, Cn, B, reverse(pB′), true, A, reverse(pA′), false, pAB′)
+    mc1_zero = BlockTensorKit._block_contract_memcost(dA, dB, 0, Cn, A2, pA′, false, B3, pB′, false, pAB_n)
+    mc3_zero = BlockTensorKit._block_contract_memcost(dB, dA, 0, Cn, B3, reverse(pB′), false, A2, reverse(pA′), false, pAB′)
+    mc1_proxy = BlockTensorKit._block_contract_memcost(dA, dB, dC, Cn, A2, pA′, false, B3, pB′, false, pAB_n)
+    mc3_proxy = BlockTensorKit._block_contract_memcost(dB, dA, dC, Cn, B3, reverse(pB′), false, A2, reverse(pA′), false, pAB′)
     @test mc1_zero == mc3_zero
     @test mc3_proxy < mc1_proxy
     buf_n = TensorOperations.BufferAllocator()
     salloc_n = StrictTrackingAllocator(buf_n)
     @test TensorOperations.tensorcontract!(
-        Cn, A, pA_n, false, B, pB_n, true, pAB_n, 1.0, 0.0,
+        Cn, A2, pA_n, false, B3, pB_n, false, pAB_n, 1.0, 0.0,
         TensorOperations.DefaultBackend(), salloc_n,
     ) === Cn
     @test convert(TensorMap, Cn) ≈ Cref_n
-    @test salloc_n.allocs == nonzero_length(A)
+    @test salloc_n.allocs == nonzero_length(A2)
     @test _is_balanced(salloc_n)
     @test isempty(buf_n)
 end
