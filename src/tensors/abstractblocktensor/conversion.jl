@@ -26,10 +26,9 @@ function _copy_subblocks!(tdst::AbstractBlockTensorMap, tsrc::AbstractTensorMap)
     offsets = map(_sumspace_offsets, eachspace(tdst).sumspaces)
     src = Base.Fix1(getsubblock, subblockcache(tsrc))
     for (I, V) in pairs(eachspace(tdst))
+        issparse(tdst) && dim(V) == 0 && continue
         v = similar(eltype(tdst), V)
-        vblocks = _subblock_pairs(v)
-        issparse(tdst) && all(isempty ∘ last, vblocks) && continue
-        for (f, dst) in vblocks
+        for (f, dst) in _subblock_pairs(v)
             copy!(dst, view(src(f), _subblock_ranges(offsets, f, I)...))
         end
         @inbounds tdst[I] = v
@@ -39,7 +38,17 @@ end
 
 # for every sector `c` of `V`, the cumulative dimensions of `c` over the summands of `V`
 function _sumspace_offsets(V)
-    return SectorDict{sectortype(V), Vector{Int}}(c => cumsum(vcat(0, [dim(Vᵢ, c) for Vᵢ in V])) for c in sectors(V))
+    n = length(V)
+    return SectorDict{sectortype(V), Vector{Int}}(
+        c => begin
+            offs = Vector{Int}(undef, n + 1)
+            offs[1] = 0
+            @inbounds for i in 1:n
+                offs[i + 1] = offs[i] + dim(V[i], c)
+            end
+            offs
+        end for c in sectors(V)
+    )
 end
 
 function Base.convert(::Type{TensorMap}, t::AbstractBlockTensorMap)

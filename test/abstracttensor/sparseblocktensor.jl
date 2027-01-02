@@ -342,6 +342,59 @@ end
     end
     t = randisometry!(spzeros(Vu ⊗ Vu ← Vu))
     @test t' * t ≈ id(domain(t))
+
+    # diagonalentries & storeentries! on empty-sector, 0-leg, and rectangular spaces
+    Vzero = SumSpace(ℂ^0, ℂ^2, ℂ^1)
+    for Wdiag in (Vzero ⊗ Vzero ← Vzero ⊗ Vzero, Vzero ← one(Vzero), one(Vzero) ← Vzero, Vu ⊗ Vu ← Vu)
+        ts = spzeros(Float64, Wdiag)
+        diag_inds = BlockTensorKit.diagonalentries(ts)
+        @test all(I -> dim(eachspace(ts)[I]) > 0, diag_inds)
+        @test BlockTensorKit.storeentries!(spzeros(Float64, Wdiag), diag_inds) isa SparseBlockTensorMap
+        if codomain(Wdiag) ≿ domain(Wdiag)
+            @test Set(nonzero_keys(TensorKit.isometry!(spzeros(Float64, Wdiag)))) == diag_inds
+        end
+        if codomain(Wdiag) == domain(Wdiag)
+            @test TensorKit.one!(spzeros(Float64, Wdiag)) == BlockTensorMap(TensorKit.one!(BlockTensorMap(spzeros(Float64, Wdiag))))
+        end
+    end
+end
+
+@testset "dropzeros! and droptol!" begin
+    Vh = SumSpace(ℂ^2, ℂ^2, ℂ^2)
+    W = Vh ← Vh
+    ts = spzeros(Float64, W)
+    ts[1, 1] = zeros(Float64, ℂ^2 ← ℂ^2)
+    ts[2, 2] = TensorMap(fill(1.0e-12, 2, 2), ℂ^2 ← ℂ^2)
+    ts[3, 3] = TensorMap(fill(1.0, 2, 2), ℂ^2 ← ℂ^2)
+    td = BlockTensorMap(ts)
+
+    ts_z = copy(ts)
+    @test dropzeros!(ts_z) === ts_z
+    @test Set(nonzero_keys(ts_z)) == Set((CartesianIndex(2, 2), CartesianIndex(3, 3)))
+
+    ts_t = copy(ts)
+    @test droptol!(ts_t, 1.0e-8) === ts_t
+    @test Set(nonzero_keys(ts_t)) == Set((CartesianIndex(3, 3),))
+
+    # BlockTensorMap: dropzeros! is a no-op; droptol! zeroes blocks in place
+    td_z = copy(td)
+    @test dropzeros!(td_z) === td_z
+    @test td_z == td
+
+    td_t = copy(td)
+    @test droptol!(td_t, 1.0e-8) === td_t
+    @test iszero(norm(td_t[1, 1])) && iszero(norm(td_t[2, 2]))
+    @test td_t[3, 3] == td[3, 3]
+
+    # Empty/zero-dim block _copy_subblocks! parity and _sumspace_offsets
+    Vz = SumSpace(ℂ^0, ℂ^2, ℂ^0, ℂ^1)
+    Wz = Vz ← Vz
+    tm_z = randn(Float64, oplus(Vz) ← oplus(Vz))
+    sp_z = SparseBlockTensorMap(tm_z, Wz)
+    @test convert(TensorMap, sp_z) ≈ tm_z
+    @test all(I -> dim(eachspace(sp_z)[I]) > 0, nonzero_keys(sp_z))
+    offs = BlockTensorKit._sumspace_offsets(Vz)
+    @test offs[Trivial()] == [0, 0, 2, 2, 3]
 end
 
 @testset "copy! on SparseBlockTensorMap preserves extra keys" begin
