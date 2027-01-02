@@ -74,11 +74,18 @@ end
 @inline function _addblock!(
         f, t::AbstractBlockTensorMap, I::CartesianIndex, β::Number = one(scalartype(t)), allocator = nothing
     )
-    if haskey(t, I)
+    if t isa SparseBlockTensorMap
+        existing = get(t.data, I, nothing)
+        if existing !== nothing
+            w = iszero(β) ? f(existing, Zero()) : f(existing, β)
+            w === existing || (t.data[I] = w)
+            return t
+        end
+    elseif haskey(t, I)
         t[I] = iszero(β) ? f(t[I], Zero()) : f(t[I], β)
-    else
-        _set_newblock!(b -> f(b, Zero()), t, I, allocator)
+        return t
     end
+    _set_newblock!(b -> f(b, Zero()), t, I, allocator)
     return t
 end
 

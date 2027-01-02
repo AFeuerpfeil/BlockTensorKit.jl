@@ -591,16 +591,25 @@ function _block_tensortrace!(
         @inbounds for (Isrc, vsrc) in nonzero_pairs(tsrc)
             TT.getindices(Isrc.I, q₁) == TT.getindices(Isrc.I, q₂) || continue
             Idst = CartesianIndex(TT.getindices(Isrc.I, p_lin))
-            if haskey(tdst, Idst)
+            if tdst isa SparseBlockTensorMap
+                existing = get(tdst.data, Idst, nothing)
+                if existing !== nothing
+                    w = _tensortrace_block!(
+                        existing, vsrc, (p₁, p₂), (q₁, q₂), conjA, α′, one(TC), backend, allocator
+                    )
+                    w === existing || (tdst.data[Idst] = w)
+                    continue
+                end
+            elseif haskey(tdst, Idst)
                 tdst[Idst] = _tensortrace_block!(
                     tdst[Idst], vsrc, (p₁, p₂), (q₁, q₂), conjA, α′, one(TC), backend, allocator
                 )
-            else
-                _set_newblock!(tdst, Idst, allocator) do c
-                    _tensortrace_block!(
-                        c, vsrc, (p₁, p₂), (q₁, q₂), conjA, α′, Zero(), backend, allocator
-                    )
-                end
+                continue
+            end
+            _set_newblock!(tdst, Idst, allocator) do c
+                _tensortrace_block!(
+                    c, vsrc, (p₁, p₂), (q₁, q₂), conjA, α′, Zero(), backend, allocator
+                )
             end
         end
     elseif tdst isa AbstractBlockTensorMap
@@ -679,14 +688,23 @@ function TK.planartrace!(
     @inbounds for (Isrc, vsrc) in nonzero_pairs(tsrc)
         TT.getindices(Isrc.I, q₁) == TT.getindices(Isrc.I, q₂) || continue
         Idst = CartesianIndex(TT.getindices(Isrc.I, p_lin))
-        if haskey(tdst, Idst)
+        if tdst isa SparseBlockTensorMap
+            existing = get(tdst.data, Idst, nothing)
+            if existing !== nothing
+                w = TK.planartrace!(
+                    existing, vsrc, (p₁, p₂), (q₁, q₂), α′, one(TC), backend, allocator
+                )
+                w === existing || (tdst.data[Idst] = w)
+                continue
+            end
+        elseif haskey(tdst, Idst)
             tdst[Idst] = TK.planartrace!(
                 tdst[Idst], vsrc, (p₁, p₂), (q₁, q₂), α′, one(TC), backend, allocator
             )
-        else
-            _set_newblock!(tdst, Idst, allocator) do c
-                TK.planartrace!(c, vsrc, (p₁, p₂), (q₁, q₂), α′, Zero(), backend, allocator)
-            end
+            continue
+        end
+        _set_newblock!(tdst, Idst, allocator) do c
+            TK.planartrace!(c, vsrc, (p₁, p₂), (q₁, q₂), α′, Zero(), backend, allocator)
         end
     end
     return tdst

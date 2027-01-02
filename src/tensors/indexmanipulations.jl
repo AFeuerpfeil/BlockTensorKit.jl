@@ -57,18 +57,27 @@ end
         levels::IndexTuple, twistmask::Tuple{Vararg{Bool}}, α′, β′, backend, allocator
     )
     p_lin = (p[1]..., p[2]...)
+    γ = iszero(β′) ? Zero() : β′
     @inbounds for (I, v) in nonzero_pairs(tsrc)
         I′ = CartesianIndex(TT.getindices(I.I, p_lin))
-        if haskey(tdst, I′)
-            γ = iszero(β′) ? Zero() : β′
+        if tdst isa SparseBlockTensorMap
+            existing = get(tdst.data, I′, nothing)
+            if existing !== nothing
+                w = _braid_block!(
+                    existing, v, p, conjsrc, levels, twistmask, α′, γ, backend, allocator
+                )
+                w === existing || (tdst.data[I′] = w)
+                continue
+            end
+        elseif haskey(tdst, I′)
             tdst[I′] = _braid_block!(
                 tdst[I′], v, p, conjsrc, levels, twistmask, α′, γ, backend, allocator
             )
-        else
-            _set_newblock!(tdst, I′, allocator) do b
-                # `@inbounds` doesn't reach into this closure
-                @inbounds _braid_block!(b, v, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator)
-            end
+            continue
+        end
+        _set_newblock!(tdst, I′, allocator) do b
+            # `@inbounds` doesn't reach into this closure
+            @inbounds _braid_block!(b, v, p, conjsrc, levels, twistmask, α′, Zero(), backend, allocator)
         end
     end
     return tdst
