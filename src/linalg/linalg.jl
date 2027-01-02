@@ -146,18 +146,32 @@ end
 # Untyped to avoid Julia 1.13+ MethodTable backedge explosion on abstract/Union tensor types.
 function _pack_flat_entries(t, contract_codomain, adj)
     sz = size(t)
-    lin_cod = LinearIndices(TT.getindices(sz, codomainind(t)))
-    lin_dom = LinearIndices(TT.getindices(sz, domainind(t)))
-    first_pair = first(nonzero_pairs(t))
-    FB = typeof(_flatblock(last(first_pair), adj))
-    entries = Vector{Tuple{Int, Int, FB}}(undef, nonzero_length(t))
-    idx = 0
-    @inbounds for (I, v) in nonzero_pairs(t)
-        idx += 1
-        r = lin_cod[TT.getindices(I.I, codomainind(t))...]
-        c = lin_dom[TT.getindices(I.I, domainind(t))...]
-        k, o = contract_codomain ? (r, c) : (c, r)
-        entries[idx] = (k, o, _flatblock(v, adj))
+    cod = codomainind(t)
+    dom = domainind(t)
+    lin_cod = LinearIndices(TT.getindices(sz, cod))
+    lin_dom = LinearIndices(TT.getindices(sz, dom))
+    nps = nonzero_pairs(t)
+    it = iterate(nps)
+    isnothing(it) && throw(ArgumentError("collection must be non-empty"))
+    (I1, v1), state = it
+    fb1 = _flatblock(v1, adj)
+    entries = Vector{Tuple{Int, Int, typeof(fb1)}}(undef, nonzero_length(t))
+    @inbounds begin
+        r1 = lin_cod[TT.getindices(I1.I, cod)...]
+        c1 = lin_dom[TT.getindices(I1.I, dom)...]
+        k1, o1 = contract_codomain ? (r1, c1) : (c1, r1)
+        entries[1] = (k1, o1, fb1)
+        idx = 1
+        it = iterate(nps, state)
+        while it !== nothing
+            (I, v), state = it
+            idx += 1
+            r = lin_cod[TT.getindices(I.I, cod)...]
+            c = lin_dom[TT.getindices(I.I, dom)...]
+            k, o = contract_codomain ? (r, c) : (c, r)
+            entries[idx] = (k, o, _flatblock(v, adj))
+            it = iterate(nps, state)
+        end
     end
     return entries
 end
@@ -211,46 +225,12 @@ end
     return nothing
 end
 
-# Untyped to avoid Julia 1.13+ MethodTable backedge explosion when callers infer abstract `_FlatBlock`.
-@noinline function _flat_sparse_output_lins(entriesA, entriesB, mC)
+# Untyped to avoid Julia 1.13+ MethodTable backedge explosion when callers infer abstract `_FlatBlock`/`α`.
+@noinline function _flat_sparse_to_sparse_mul!(C, entriesA, entriesB, mC, α, allocator)
     sort!(entriesA; by = first)
     sort!(entriesB; by = first)
-    lins = Set{Int}()
-    nA, nB = length(entriesA), length(entriesB)
-    iA = iB = 1
-    @inbounds while iA <= nA && iB <= nB
-        kA = entriesA[iA][1]
-        kB = entriesB[iB][1]
-        if kA == kB
-            jA = iA
-            while jA < nA && entriesA[jA + 1][1] == kA
-                jA += 1
-            end
-            jB = iB
-            while jB < nB && entriesB[jB + 1][1] == kB
-                jB += 1
-            end
-            for pB in iB:jB
-                col = entriesB[pB][2]
-                col_off = (col - 1) * mC
-                for pA in iA:jA
-                    row = entriesA[pA][2]
-                    push!(lins, row + col_off)
-                end
-            end
-            iA = jA + 1
-            iB = jB + 1
-        elseif kA < kB
-            iA += 1
-        else
-            iB += 1
-        end
-    end
-    return lins
-end
-
-# Untyped to avoid Julia 1.13+ MethodTable backedge explosion when callers infer abstract `_FlatBlock`/`α`.
-@noinline function _flat_sparse_to_sparse_mul!(flatC, entriesA, entriesB, mC, α)
+    cartC = CartesianIndices(size(C))
+    flatC = nothing
     nA, nB = length(entriesA), length(entriesB)
     iA = iB = 1
     @inbounds while iA <= nA && iB <= nB
@@ -270,7 +250,25 @@ end
                 col_off = (col - 1) * mC
                 for pA in iA:jA
                     _, row, blkA = entriesA[pA]
-                    _sector_gemm!(flatC[row + col_off], blkA, blkB, α)
+                    lin = row + col_off
+                    if flatC === nothing
+                        IC = cartC[lin]
+                        cblk = get(C.data, IC, nothing)
+                        cblk === nothing && (cblk = _set_newblock_val!(zerovector!, C, IC, allocator))
+                        fb = _flatblock(cblk, false)
+                        flatC = Dict{Int, typeof(fb)}()
+                        flatC[lin] = fb
+                    else
+                        fb = get(flatC, lin, nothing)
+                        if fb === nothing
+                            IC = cartC[lin]
+                            cblk = get(C.data, IC, nothing)
+                            cblk === nothing && (cblk = _set_newblock_val!(zerovector!, C, IC, allocator))
+                            fb = _flatblock(cblk, false)
+                            flatC[lin] = fb
+                        end
+                    end
+                    _sector_gemm!(fb, blkA, blkB, α)
                 end
             end
             iA = jA + 1
@@ -314,31 +312,7 @@ function _flat_block_mul!(C, A, adjA, B, adjB, α_raw, allocator = nothing)
         return C
     end
     mC, _ = _mat_dims(C)
-    out_lins = _flat_sparse_output_lins(entriesA, entriesB, mC)
-    isempty(out_lins) && return C
-    cartC = CartesianIndices(size(C))
-    first_lin = first(out_lins)
-    IC1 = cartC[first_lin]
-    cblk1 = if haskey(C, IC1)
-        C[IC1]
-    else
-        _set_newblock_val!(zerovector!, C, IC1, allocator)
-    end
-    fb1 = _flatblock(cblk1, false)
-    flatC = Dict{Int, typeof(fb1)}()
-    sizehint!(flatC, length(out_lins))
-    flatC[first_lin] = fb1
-    for lin in out_lins
-        lin == first_lin && continue
-        IC = cartC[lin]
-        cblk = if haskey(C, IC)
-            C[IC]
-        else
-            _set_newblock_val!(zerovector!, C, IC, allocator)
-        end
-        flatC[lin] = _flatblock(cblk, false)
-    end
-    _flat_sparse_to_sparse_mul!(flatC, entriesA, entriesB, mC, α)
+    _flat_sparse_to_sparse_mul!(C, entriesA, entriesB, mC, α, allocator)
     return C
 end
 
@@ -481,18 +455,22 @@ end
 function LinearAlgebra.norm(tA::AbstractBlockTensorMap, p::Real = 2)
     vals = nonzero_values(tA)
     isempty(vals) && return norm(zero(scalartype(tA)), p)
-    return LinearAlgebra.norm(map(Base.Fix2(norm, p), vals), p)
+    return LinearAlgebra.norm(Iterators.map(Base.Fix2(norm, p), vals), p)
 end
 
 function Base.:(==)(t1::AbstractBlockTensorMap, t2::AbstractBlockTensorMap)
     space(t1) == space(t2) || return false
-    for I in nonzero_keys(t1)
-        v1 = t1[I]
-        (haskey(t2, I) ? v1 == t2[I] : iszero(norm(v1))) || return false
+    @inbounds for (I, v1) in nonzero_pairs(t1)
+        if issparse(t2)
+            v2 = get(t2.data, I, nothing)
+            (v2 === nothing ? iszero(norm(v1)) : v1 == v2) || return false
+        else
+            v1 == t2[I] || return false
+        end
     end
     if issparse(t1)
-        for I in nonzero_keys(t2)
-            haskey(t1, I) || iszero(norm(t2[I])) || return false
+        @inbounds for (I, v2) in nonzero_pairs(t2)
+            haskey(t1, I) || iszero(norm(v2)) || return false
         end
     end
     return true
@@ -502,8 +480,9 @@ function LinearAlgebra.tr(t::AbstractBlockTensorMap)
     domain(t) == codomain(t) ||
         throw(SpaceMismatch("Trace of a tensor only exist when domain == codomain"))
     s = zero(scalartype(t)) * zero(TK.dimscalartype(sectortype(t)))
-    for I in nonzero_keys(t)
-        TT.getindices(I.I, codomainind(t)) == TT.getindices(I.I, domainind(t)) && (s += tr(t[I]))
+    cod, dom = codomainind(t), domainind(t)
+    @inbounds for (I, v) in nonzero_pairs(t)
+        TT.getindices(I.I, cod) == TT.getindices(I.I, dom) && (s += tr(v))
     end
     return s
 end

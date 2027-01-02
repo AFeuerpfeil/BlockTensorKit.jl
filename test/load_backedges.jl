@@ -12,7 +12,6 @@ using BlockTensorKit
         BlockTensorKit._pack_flat_entries,
         BlockTensorKit._flat_dense_mul!,
         BlockTensorKit._flat_sparse_to_dense_mul!,
-        BlockTensorKit._flat_sparse_output_lins,
         BlockTensorKit._flat_sparse_to_sparse_mul!,
         BlockTensorKit._flat_block_mul!,
         BlockTensorKit._generic_block_mul!,

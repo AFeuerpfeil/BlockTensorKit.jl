@@ -103,22 +103,30 @@ end
 function VI.inner(x::AbstractBlockTensorMap, y::AbstractBlockTensorMap)
     space(x) == space(y) || throw(SpaceMismatch("$(space(x)) ≠ $(space(y))"))
     T = VI.promote_inner(x, y)
+    s = zero(T)
     # only entries that are nonzero in both contribute: probe the larger with the smaller
     if issparse(x) && issparse(y)
-        s = zero(T)
         if nonzero_length(x) <= nonzero_length(y)
             for (I, v) in nonzero_pairs(x)
-                haskey(y, I) && (s += inner(v, y[I]))
+                w = get(y.data, I, nothing)
+                w === nothing || (s += inner(v, w))
             end
         else
             for (I, w) in nonzero_pairs(y)
-                haskey(x, I) && (s += inner(x[I], w))
+                v = get(x.data, I, nothing)
+                v === nothing || (s += inner(v, w))
             end
         end
         return s
     end
-    ks = nonzero_keys(issparse(y) ? y : x)
-    return sum(ks; init = zero(T)) do I
-        inner(x[I], y[I])
+    if issparse(y)
+        @inbounds for (I, w) in nonzero_pairs(y)
+            s += inner(x[I], w)
+        end
+    else
+        @inbounds for (I, v) in nonzero_pairs(x)
+            s += inner(v, y[I])
+        end
     end
+    return s
 end

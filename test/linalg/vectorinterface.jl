@@ -234,4 +234,12 @@ end
     s_empty = spzeros(ComplexF64, W)
     @test iszero(@inferred inner(sx, s_empty))
     @test iszero(@inferred inner(s_empty, sy))
+
+    # norm overflow scaling via Iterators.map + zero-alloc warm path
+    sx_big = scale(sx, 1.0e200)
+    dx_big = scale(dx, 1.0e200)
+    for p in (1, 2, Inf)
+        @test norm(sx_big, p) ≈ norm(convert(TensorMap, sx_big), p)
+        @test norm(dx_big, p) ≈ norm(convert(TensorMap, dx_big), p)
+    end
 end
